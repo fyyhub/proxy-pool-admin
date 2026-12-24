@@ -16,6 +16,14 @@ const LABELS = {
   check: { ok: '通过', failed: '失败', tampered: '篡改' },
   stage: { tcp: 'TCP 连接', http: 'HTTP 判定', https: 'HTTPS 判定', target: '目标网站' },
   trigger: { schedule: '定时', manual: '手动', report: '爬虫回报' },
+  route: {
+    overview: '总览',
+    sources: '来源管理',
+    scripts: '采集脚本',
+    files: '文件与导入',
+    dryrun: '试运行',
+    proxies: '代理节点',
+  },
 };
 const SORTS = [
   ['recent', '最近检查'],
@@ -28,9 +36,12 @@ const PAGE_SIZE = 50;
 const ROW_BATCH = 200;
 
 const els = {
+  shell: document.getElementById('shell'),
   view: document.getElementById('view'),
   nav: document.getElementById('nav'),
+  sidebarFoot: document.getElementById('sidebar-foot'),
   tools: document.getElementById('tools'),
+  crumb: document.getElementById('crumb'),
   updated: document.getElementById('updated'),
   toast: document.getElementById('toast'),
   dialog: document.getElementById('dialog'),
@@ -94,14 +105,14 @@ function fill(el, ...children) {
 
 const ROLES = { TABLE: 'table', THEAD: 'rowgroup', TBODY: 'rowgroup', TR: 'row', TD: 'cell' };
 
-function stackRoles(table) {
-  for (const node of [table, ...table.querySelectorAll('thead, tbody, tr, th, td')]) {
+function stackRoles(tableEl) {
+  for (const node of [tableEl, ...tableEl.querySelectorAll('thead, tbody, tr, th, td')]) {
     const role = node.tagName === 'TH'
       ? (node.getAttribute('scope') === 'col' ? 'columnheader' : 'rowheader')
       : ROLES[node.tagName];
     if (role) node.setAttribute('role', role);
   }
-  return table;
+  return tableEl;
 }
 
 function table(className, headers, rows) {
@@ -112,6 +123,29 @@ function table(className, headers, rows) {
     }))),
     h('tbody', {}, rows),
   ));
+}
+
+function copyButton(text, label = '复制地址') {
+  return h('button', {
+    class: 'btn quiet sm',
+    type: 'button',
+    'aria-label': `${label} ${text}`,
+    title: label,
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        notify(`已复制 ${text}`);
+      } catch {
+        notify('浏览器不允许自动复制，请手动选择复制', 'bad');
+      }
+    },
+  },
+    s('svg', { class: 'btn-icon', viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+      s('rect', { x: '7', y: '7', width: '10', height: '10', rx: '2' }),
+      s('path', { d: 'M13 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2' }),
+    ),
+    h('span', {}, '复制'),
+  );
 }
 
 /* ---------- 格式 ---------- */
@@ -157,7 +191,13 @@ function duration(seconds) {
 
 function millis(value) {
   if (value == null) return '—';
-  return value >= 1000 ? `${(value / 1000).toFixed(1)} 秒` : `${value} 毫秒`;
+  return value >= 1000 ? `${(value / 1000).toFixed(1)} 秒` : `${value} ms`;
+}
+
+function latencyEl(value) {
+  if (value == null) return '—';
+  const tone = value <= 500 ? 'ok-text' : (value >= 2000 ? 'warn-text' : null);
+  return h('span', { class: tone }, millis(value));
 }
 
 function address(p) {
@@ -166,6 +206,11 @@ function address(p) {
 }
 
 function httpsLabel(value) {
+  if (value == null) return chip('未测', 'soft');
+  return value ? chip('支持', 'ok') : chip('不支持', 'off');
+}
+
+function httpsText(value) {
   if (value == null) return '未测';
   return value ? '支持' : '不支持';
 }
@@ -176,7 +221,7 @@ const statusChip = (status) => chip(LABELS.status[status] || status, `s-${status
 function healthChip(source) {
   if (!source.in_config) return chip('已从配置删除', 'off');
   if (!source.enabled) return chip('已停用', 'off');
-  const tone = { ok: 'ok', anomaly: 'bad', failed: 'bad' }[source.health] || '';
+  const tone = { ok: 'ok', anomaly: 'bad', failed: 'bad' }[source.health] || 'soft';
   return chip(LABELS.health[source.health] || source.health, tone);
 }
 
@@ -198,9 +243,17 @@ function fact(label, value, tone) {
 }
 
 function pageHead(title, lead, ...extra) {
+  const actions = extra.flat(Infinity).filter((c) => c != null && c !== false);
   return h('div', { class: 'page-head' },
     h('div', {}, h('h1', {}, title), lead ? h('p', { class: 'lead' }, lead) : null),
-    extra,
+    actions.length ? h('div', { class: 'page-head-actions' }, actions) : null,
+  );
+}
+
+function terminalBlock(title, content) {
+  return h('div', { class: 'terminal' },
+    h('div', { class: 'terminal-head' }, h('span', {}, title)),
+    h('pre', { class: 'log', tabindex: 0 }, content),
   );
 }
 
@@ -303,13 +356,18 @@ async function route({ refresh = false } = {}) {
     return;
   }
   const [found, name, render] = match;
+  els.shell.classList.remove('is-login');
   els.nav.hidden = false;
+  els.sidebarFoot.hidden = false;
   els.tools.hidden = false;
+  els.crumb.textContent = LABELS.route[name] || name;
   for (const link of els.nav.querySelectorAll('a')) {
     if (link.dataset.route === name) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
-  if (!refresh) els.view.replaceChildren(h('p', { class: 'loading' }, '正在加载…'));
+  if (!refresh) {
+    els.view.replaceChildren(h('div', { class: 'loading-box' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), '正在加载…'));
+  }
   els.view.setAttribute('aria-busy', 'true');
   try {
     await render(ctx, ...found.slice(1));
@@ -326,7 +384,7 @@ async function route({ refresh = false } = {}) {
       return;
     }
     els.view.replaceChildren(h('div', { class: 'note bad', role: 'alert' },
-      h('p', {}, error.message),
+      h('div', { class: 'note-body' }, h('p', {}, error.message)),
       h('button', { class: 'btn', type: 'button', onclick: () => route() }, '重试'),
     ));
   } finally {
@@ -337,16 +395,23 @@ async function route({ refresh = false } = {}) {
 function renderLogin(message) {
   clearTimers();
   state.seq += 1;
+  els.shell.classList.add('is-login');
   els.nav.hidden = true;
+  els.sidebarFoot.hidden = true;
   els.tools.hidden = true;
   document.title = '登录 · 代理池管理';
   const input = h('input', {
-    id: 'token', type: 'password', autocomplete: 'current-password', required: true, spellcheck: 'false',
+    id: 'token',
+    type: 'password',
+    autocomplete: 'current-password',
+    placeholder: '输入 ADMIN_TOKEN',
+    required: true,
+    spellcheck: 'false',
   });
   const error = h('p', { class: 'form-error', role: 'alert' }, message || '');
-  const button = h('button', { class: 'btn primary', type: 'submit' }, '进入');
+  const button = h('button', { class: 'btn primary login-submit', type: 'submit' }, '进入控制台');
   const form = h('form', {
-    class: 'login',
+    class: 'login-form',
     onsubmit: async (event) => {
       event.preventDefault();
       button.disabled = true;
@@ -362,13 +427,28 @@ function renderLogin(message) {
       }
     },
   },
-    h('h1', {}, '代理池管理'),
-    h('p', { class: 'lead' }, '输入启动服务时设置的 ADMIN_TOKEN。口令只存在当前标签页，关掉后要重新输入。'),
     h('label', { class: 'field', for: 'token' }, h('span', {}, '管理口令'), input),
     error,
-    h('div', {}, button),
+    button,
   );
-  els.view.replaceChildren(form);
+
+  const card = h('div', { class: 'login-card' },
+    h('div', { class: 'login-brand' },
+      h('span', { class: 'brand-mark', 'aria-hidden': 'true' },
+        s('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+          s('path', { d: 'M2 12c2-2.2 4-2.2 6 0s4 2.2 6 0 4-2.2 6 0' }),
+          s('path', { d: 'M2 17c2-2.2 4-2.2 6 0s4 2.2 6 0 4-2.2 6 0' }),
+          s('path', { d: 'M4 7h16' }),
+        )),
+      h('div', { class: 'brand-text' },
+        h('h1', {}, '代理池管理'),
+        h('span', { class: 'brand-sub' }, 'Proxy Pool Console'),
+      ),
+    ),
+    form,
+    h('p', { class: 'login-hint' }, '请输入启动服务时设置的 ADMIN_TOKEN。口令仅保存在当前浏览器标签页的会话存储中，关闭后需重新验证。'),
+  );
+  els.view.replaceChildren(card);
   input.focus();
 }
 
@@ -384,18 +464,38 @@ async function renderOverview(ctx) {
   const animate = !state.animated;
   state.animated = true;
 
+  const onlineFlows = Object.values(data.flows).filter((f) => f.online).length;
+  const totalFlows = Object.keys(LABELS.flow).length;
+
   els.view.replaceChildren(
-    pageHead('总览', '可用代理的水位、三条流程是否在线，以及需要处理的告警。'),
+    pageHead('总览', '实时监控可用代理水位、三条核心流程健康状态与待处理告警。'),
     alertsSection(data, lowActive, lowHttps),
-    h('section', { class: 'tanks', 'aria-label': '可用代理水位' },
-      tank({ title: '可用代理', value: counts.active, min: settings.min_active, trend: data.trend, key: 'active', low: lowActive, animate }),
-      tank({ title: '能访问 HTTPS', value: data.https_active, min: settings.min_https, trend: data.trend, key: 'https', low: lowHttps, animate }),
+    h('section', { class: 'kpi-grid', 'aria-label': '核心指标' },
+      kpiCard('可用代理', fmt(counts.active), `告警下限 ${fmt(settings.min_active)}`, lowActive ? chip('低于下限', 'bad') : chip('水位正常', 'ok'), lowActive),
+      kpiCard('HTTPS 可用', fmt(data.https_active), `告警下限 ${fmt(settings.min_https)}`, lowHttps ? chip('低于下限', 'bad') : chip('水位正常', 'ok'), lowHttps),
+      kpiCard('代理池总量', fmt(data.total), `待验证 ${fmt(counts.new)} · 观察 ${fmt(counts.suspect)}`, chip(`可用占比 ${data.total ? ((counts.active / data.total) * 100).toFixed(1) : '0.0'}%`, 'soft'), false),
+      kpiCard('运行流程', `${onlineFlows} / ${totalFlows}`, `近 1 小时检查 ${fmt(data.checker.checks_1h)} 次`, onlineFlows === totalFlows ? chip('全部在线', 'ok') : chip('部分离线', 'bad'), onlineFlows < totalFlows),
+    ),
+    h('section', { class: 'tanks', 'aria-label': '24 小时水位走势' },
+      tank({ id: 'active', title: '可用代理水位', value: counts.active, min: settings.min_active, trend: data.trend, key: 'active', low: lowActive, animate }),
+      tank({ id: 'https', title: 'HTTPS 可用水位', value: data.https_active, min: settings.min_https, trend: data.trend, key: 'https', low: lowHttps, animate }),
     ),
     statusSection(data),
     h('div', { class: 'split' }, protocolSection(data), flowsSection(data)),
     settingsSection(settings),
   );
   every(30000, () => route({ refresh: true }));
+}
+
+function kpiCard(label, value, sub, badge, isBad) {
+  return h('div', { class: `kpi${isBad ? ' is-bad' : ''}` },
+    h('div', { class: 'kpi-top' },
+      h('span', { class: 'kpi-label' }, label),
+      badge,
+    ),
+    h('div', { class: 'kpi-val' }, value),
+    h('div', { class: 'kpi-sub' }, sub),
+  );
 }
 
 function alertsSection(data, lowActive, lowHttps) {
@@ -405,12 +505,17 @@ function alertsSection(data, lowActive, lowHttps) {
   }
   if (lowHttps) {
     items.push(alertItem('HTTPS 可用不足',
-      `能访问 HTTPS 的只有 ${fmt(data.https_active)} 个，低于下限 ${fmt(data.settings.min_https)}。公开代理撑不住时，接入付费代理或自建节点。`));
+      `能访问 HTTPS 的只有 ${fmt(data.https_active)} 个，低于下限 ${fmt(data.settings.min_https)}。公开代理撑不住时，可接入付费代理或自建节点。`));
   }
   for (const event of data.alerts) {
     items.push(alertItem(LABELS.event[event.kind] || event.kind, event.message, event));
   }
-  if (!items.length) return h('p', { class: 'calm' }, '没有需要处理的告警。');
+  if (!items.length) {
+    return h('div', { class: 'calm-banner', role: 'status' },
+      h('span', { class: 'dot', 'aria-hidden': 'true' }),
+      '系统运行平稳，当前没有需要处理的告警。',
+    );
+  }
   return h('section', { class: 'alerts', 'aria-labelledby': 'h-alerts' },
     h('h2', { id: 'h-alerts', class: 'sr-only' }, '告警'),
     h('ul', {}, items),
@@ -419,18 +524,18 @@ function alertsSection(data, lowActive, lowHttps) {
 
 function alertItem(label, message, event) {
   const ack = event ? h('button', {
-    class: 'btn', type: 'button', onclick: () => act(ack, `alerts/${event.id}/ack`),
+    class: 'btn sm', type: 'button', onclick: () => act(ack, `alerts/${event.id}/ack`),
   }, '知道了') : null;
   return h('li', { class: 'alert' },
     chip(label, 'bad'),
     h('p', {}, event?.subject ? [h('b', {}, event.subject), '：'] : null, message),
     event ? timeEl(event.created_at) : null,
-    event?.kind?.startsWith('source_') ? h('a', { class: 'btn quiet', href: '#/sources' }, '查看来源') : null,
+    event?.kind?.startsWith('source_') ? h('a', { class: 'btn quiet sm', href: '#/sources' }, '查看来源') : null,
     ack,
   );
 }
 
-function tank({ title, value, min, trend, key, low, animate }) {
+function tank({ id, title, value, min, trend, key, low, animate }) {
   const W = 1000;
   const H = 300;
   const end = nowS();
@@ -440,6 +545,8 @@ function tank({ title, value, min, trend, key, low, animate }) {
   const top = Math.max(min, value, ...values, 1) * 1.25;
   const x = (t) => ((t - start) / 86400) * W;
   const y = (v) => H - (v / top) * H;
+  const gradId = `water-grad-${id}`;
+  const color = low ? '#c6372c' : '#0c6e8c';
 
   const chart = h('div', { class: `tank-chart${low ? ' low' : ''}${animate ? ' rise' : ''}` });
   if (points.length) {
@@ -447,21 +554,29 @@ function tank({ title, value, min, trend, key, low, animate }) {
     const first = x(points[0].t).toFixed(1);
     const last = x(points.at(-1).t).toFixed(1);
     chart.append(s('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true', focusable: 'false' },
-      s('path', { class: 'water', d: `M${first},${H} L${line.join(' L')} L${last},${H} Z` }),
+      s('defs', {},
+        s('linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' },
+          s('stop', { offset: '0%', 'stop-color': color, 'stop-opacity': '0.28' }),
+          s('stop', { offset: '100%', 'stop-color': color, 'stop-opacity': '0.03' }),
+        ),
+      ),
+      s('path', { fill: `url(#${gradId})`, d: `M${first},${H} L${line.join(' L')} L${last},${H} Z` }),
       s('path', { class: 'surface', d: `M${line.join(' L')}` }),
     ));
   } else {
-    chart.append(h('p', { class: 'empty' }, '还没有记录，每 10 分钟记一次'));
+    chart.append(h('p', { class: 'empty' }, '还没有记录，每 10 分钟采样一次'));
   }
   chart.append(h('div', { class: 'threshold', style: { top: `${((y(min) / H) * 100).toFixed(2)}%` } },
     h('span', {}, `下限 ${fmt(min)}`)));
   const cursor = h('div', { class: 'cursor', hidden: true });
-  chart.append(cursor);
+  const cursorDot = h('div', { class: 'cursor-dot', hidden: true });
+  chart.append(cursor, cursorDot);
 
   const readout = h('span', { class: 'readout' });
   const showLatest = () => {
-    readout.textContent = `现在 ${fmt(value)} 个`;
+    readout.textContent = `当前 ${fmt(value)} 个`;
     cursor.hidden = true;
+    cursorDot.hidden = true;
   };
   showLatest();
   if (points.length) {
@@ -469,57 +584,83 @@ function tank({ title, value, min, trend, key, low, animate }) {
       const rect = chart.getBoundingClientRect();
       const t = start + ((event.clientX - rect.left) / rect.width) * 86400;
       const nearest = points.reduce((a, b) => (Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a));
+      const leftPct = `${(x(nearest.t) / W) * 100}%`;
+      const topPct = `${(y(nearest[key]) / H) * 100}%`;
       cursor.hidden = false;
-      cursor.style.setProperty('left', `${(x(nearest.t) / W) * 100}%`);
-      readout.textContent = `${clock(nearest.t)}  ${fmt(nearest[key])} 个`;
+      cursorDot.hidden = false;
+      cursor.style.setProperty('left', leftPct);
+      cursorDot.style.setProperty('left', leftPct);
+      cursorDot.style.setProperty('top', topPct);
+      readout.textContent = `${clock(nearest.t)} · ${fmt(nearest[key])} 个`;
     });
     chart.addEventListener('pointerleave', showLatest);
   }
-  const range = points.length ? `24 小时内最低 ${fmt(Math.min(...values))}，最高 ${fmt(Math.max(...values))}` : '';
+  const range = points.length ? `24 小时最低 ${fmt(Math.min(...values))} · 最高 ${fmt(Math.max(...values))}` : '等待数据采样';
 
   return h('figure', { class: 'tank' },
     h('figcaption', { class: 'tank-head' },
-      h('span', { class: 'tank-title' }, title),
-      h('span', { class: `tank-value${low ? ' low' : ''}` }, fmt(value)),
+      h('div', { class: 'tank-meta' },
+        h('span', { class: 'tank-title' }, title),
+        h('span', { class: 'tank-range' }, range),
+      ),
+      h('div', { class: 'tank-value-wrap' },
+        h('span', { class: `tank-value${low ? ' low' : ''}` }, fmt(value)),
+      ),
     ),
     h('div', { role: 'img', 'aria-label': `${title}现在 ${value} 个，下限 ${min} 个。${range}` }, chart),
     h('div', { class: 'tank-axis', 'aria-hidden': 'true' },
       h('span', {}, '24 小时前'), h('span', {}, '12 小时前'), h('span', {}, '现在')),
-    h('div', { class: 'tank-foot', 'aria-hidden': 'true' }, readout, h('span', { class: 'muted' }, range)),
+    h('div', { class: 'tank-foot', 'aria-hidden': 'true' },
+      readout,
+      h('span', { class: 'muted' }, '移动指针查看历史采样点')),
   );
 }
 
 function statusSection(data) {
   const { counts, total } = data;
-  return h('section', { class: 'panel', 'aria-labelledby': 'h-status' },
+  return h('section', { class: 'card', 'aria-labelledby': 'h-status' },
     h('div', { class: 'panel-head' },
-      h('h2', { id: 'h-status' }, '全部代理'),
-      h('p', { class: 'muted' }, `共 ${fmt(total)} 个。失效后先冷却，不直接删。`),
+      h('div', { class: 'panel-head-left' },
+        h('h2', { id: 'h-status' }, '全部代理状态分布'),
+        h('p', { class: 'panel-sub' }, `共 ${fmt(total)} 个代理。失效后先进入冷却档位，不直接删除；点击任意状态可跳转筛选。`),
+      ),
+      h('a', { class: 'btn quiet sm', href: '#/proxies' }, '查看全部代理 →'),
     ),
     h('div', { class: 'statusbar', 'aria-hidden': 'true' },
       STATUS_ORDER.filter((st) => counts[st]).map((st) => h('span', {
         class: `seg-${st}`, style: { 'flex-grow': counts[st] }, title: `${LABELS.status[st]} ${fmt(counts[st])}`,
       })),
     ),
-    h('ul', { class: 'legend' }, STATUS_ORDER.map((st) => h('li', {},
-      h('i', { class: `seg-${st}`, 'aria-hidden': 'true' }),
-      h('a', { href: `#/proxies?status=${st}` }, LABELS.status[st]),
-      h('b', {}, fmt(counts[st])),
-      h('span', { class: 'muted' }, total ? `${((counts[st] / total) * 100).toFixed(1)}%` : ''),
+    h('div', { class: 'legend-grid' }, STATUS_ORDER.map((st) => h('a', {
+      class: 'legend-item',
+      href: `#/proxies?status=${st}`,
+    },
+      h('span', { class: 'legend-left' },
+        h('i', { class: `legend-dot seg-${st}`, 'aria-hidden': 'true' }),
+        LABELS.status[st],
+      ),
+      h('span', { class: 'legend-right' },
+        h('b', {}, fmt(counts[st])),
+        h('span', {}, total ? `${((counts[st] / total) * 100).toFixed(1)}%` : '0.0%'),
+      ),
     ))),
   );
 }
 
 function protocolSection(data) {
   const rows = data.kinds.map((kind) => h('tr', {},
-    h('th', { scope: 'row' }, h('a', { href: `#/proxies?status=active&protocol=${kind.protocol}` }, kind.protocol)),
+    h('th', { scope: 'row' },
+      h('a', { href: `#/proxies?status=active&protocol=${kind.protocol}` }, h('code', { class: 'code-pill' }, kind.protocol))),
     h('td', { class: 'num', 'data-label': '可用' }, fmt(kind.active)),
     h('td', { class: 'num', 'data-label': '其中能访问 HTTPS' }, fmt(kind.https)),
+    h('td', { class: 'num', 'data-label': 'HTTPS 占比' }, kind.active ? pct(kind.https / kind.active) : '—'),
   ));
-  return h('section', { class: 'panel', 'aria-labelledby': 'h-kinds' },
-    h('h2', { id: 'h-kinds' }, '按协议'),
+  return h('section', { class: 'card', 'aria-labelledby': 'h-kinds' },
+    h('div', { class: 'panel-head' },
+      h('h2', { id: 'h-kinds' }, '可用代理按协议分布'),
+    ),
     rows.length
-      ? table('', ['协议', ['可用', 'num'], ['其中能访问 HTTPS', 'num']], rows)
+      ? h('div', { class: 'table-wrap' }, table('', ['协议', ['可用', 'num'], ['支持 HTTPS', 'num'], ['HTTPS 占比', 'num']], rows))
       : h('p', { class: 'muted' }, '还没有可用代理。'),
   );
 }
@@ -528,29 +669,35 @@ function flowsSection(data) {
   const checker = data.checker;
   const sources = data.sources;
   const lag = checker.active_lag_s;
-  return h('section', { class: 'panel', 'aria-labelledby': 'h-flows' },
-    h('h2', { id: 'h-flows' }, '流程'),
+  return h('section', { class: 'card', 'aria-labelledby': 'h-flows' },
+    h('div', { class: 'panel-head' },
+      h('h2', { id: 'h-flows' }, '核心流程与检查状态'),
+    ),
     h('ul', { class: 'flows' }, Object.entries(LABELS.flow).map(([key, label]) => {
       const flow = data.flows[key];
       const gw = data.gateway;
-      return h('li', { class: flow.online ? 'on' : 'off' },
-        h('span', { class: 'dot', 'aria-hidden': 'true' }),
-        h('b', {}, label),
-        h('span', {}, flow.online ? '在线' : '没有运行'),
-        h('span', { class: 'muted' }, flow.beat_at ? ['上次心跳 ', timeEl(flow.beat_at)] : '从未上报'),
+      return h('li', { class: `flow-item ${flow.online ? 'on' : 'off'}` },
+        h('div', { class: 'flow-row' },
+          h('span', { class: 'flow-name' },
+            h('span', { class: 'dot', 'aria-hidden': 'true' }),
+            label,
+            chip(flow.online ? '在线' : '未运行', flow.online ? 'ok' : 'bad'),
+          ),
+          h('span', { class: 'flow-beat' }, flow.beat_at ? ['上次心跳 ', timeEl(flow.beat_at)] : '从未上报'),
+        ),
         key === 'gateway' && gw
-          ? h('span', { class: 'muted block' }, gw.enabled
-            ? `${gw.url}${gw.auth ? '（需认证）' : '（无需认证）'} · 已转发 ${fmt(gw.stats.ok)} 次 · 失败 ${fmt(gw.stats.failed)} 次`
+          ? h('div', { class: 'flow-extra' }, gw.enabled
+            ? `${gw.url}${gw.auth ? '（需认证）' : '（无需认证）'} · 已转发 ${fmt(gw.stats.ok)} · 失败 ${fmt(gw.stats.failed)}`
             : '网关已停用')
           : null,
       );
     })),
-    h('dl', { class: 'facts compact' },
-      fact('最近一小时检查', `${fmt(checker.checks_1h)} 次`),
+    h('dl', { class: 'facts three' },
+      fact('最近 1 小时检查', `${fmt(checker.checks_1h)} 次`),
       fact('到期待查', `${fmt(checker.due)} 个`),
-      fact('可用代理最长复查延迟', lag == null ? '没有延迟' : `${fmt(lag)} 秒`, lag > 60 ? 'bad' : null),
-      fact('来源', h('a', { href: '#/sources' },
-        `${sources.total} 个：正常 ${sources.ok}，异常 ${sources.anomaly}，失败 ${sources.failed}，停用 ${sources.total - sources.enabled}`), 'wide'),
+      fact('最长复查延迟', lag == null ? '无延迟' : `${fmt(lag)} 秒`, lag > 60 ? 'bad' : null),
+      fact('来源健康', h('a', { href: '#/sources' },
+        `共 ${sources.total} 个（正常 ${sources.ok} / 异常 ${sources.anomaly} / 失败 ${sources.failed} / 停用 ${sources.total - sources.enabled}）`), 'wide'),
     ),
   );
 }
@@ -558,10 +705,14 @@ function flowsSection(data) {
 function settingsSection(settings) {
   const active = h('input', { id: 'min-active', type: 'number', min: 0, max: 1000000, step: 1, required: true, value: settings.min_active });
   const https = h('input', { id: 'min-https', type: 'number', min: 0, max: 1000000, step: 1, required: true, value: settings.min_https });
-  const button = h('button', { class: 'btn', type: 'submit' }, '保存');
-  return h('section', { class: 'panel', 'aria-labelledby': 'h-settings' },
-    h('div', {}, h('h2', { id: 'h-settings' }, '告警下限'),
-      h('p', { class: 'muted' }, '可用数量低于下限时，总览顶部出现告警。')),
+  const button = h('button', { class: 'btn primary', type: 'submit' }, '保存下限');
+  return h('section', { class: 'card', 'aria-labelledby': 'h-settings' },
+    h('div', { class: 'panel-head' },
+      h('div', { class: 'panel-head-left' },
+        h('h2', { id: 'h-settings' }, '告警下限设置'),
+        h('p', { class: 'panel-sub' }, '可用数量低于对应下限时，总览顶部自动显示告警并高亮水位图。'),
+      ),
+    ),
     h('form', {
       class: 'inline-form',
       onsubmit: async (event) => {
@@ -569,7 +720,7 @@ function settingsSection(settings) {
         button.disabled = true;
         try {
           await api('settings', { method: 'PUT', body: { min_active: Number(active.value), min_https: Number(https.value) } });
-          notify('已保存');
+          notify('已保存告警下限');
           await route({ refresh: true });
         } catch (error) {
           failAction(error);
@@ -577,8 +728,8 @@ function settingsSection(settings) {
         }
       },
     },
-      h('label', { class: 'field', for: 'min-active' }, h('span', {}, '可用代理'), active),
-      h('label', { class: 'field', for: 'min-https' }, h('span', {}, '能访问 HTTPS'), https),
+      h('label', { class: 'field', for: 'min-active' }, h('span', {}, '可用代理下限'), active),
+      h('label', { class: 'field', for: 'min-https' }, h('span', {}, 'HTTPS 可用下限'), https),
       button,
     ),
   );
@@ -609,18 +760,39 @@ async function renderSources(ctx) {
   }, '重新加载 sources.yaml');
 
   const collector = data.collector;
+  const activeCount = data.sources.filter((s) => s.enabled && s.in_config).length;
+  const okCount = data.sources.filter((s) => s.enabled && s.in_config && s.health === 'ok').length;
+  const issueCount = data.sources.filter((s) => s.enabled && s.in_config && (s.health === 'anomaly' || s.health === 'failed')).length;
+  const offCount = data.sources.filter((s) => !s.enabled || !s.in_config).length;
+
   els.view.replaceChildren(
-    pageHead('来源', '“输出有效”是本次脚本格式通过去重后的数量；“最近出现”是来源在统计窗口内列出的代理数，不能直接当作同一个数字。', reload),
-    h('p', { class: `flowline ${collector.online ? 'on' : 'off'}` },
-      h('span', { class: 'dot', 'aria-hidden': 'true' }),
-      collector.online
-        ? '采集流程在线，每 5 秒取一次到期的来源。'
-        : '采集流程现在没有运行，“立即运行”要等它启动后才会执行。'),
-    h('div', { class: 'table-wrap' }, table('stack',
-      ['来源', '状态', '最近一次', ['输出有效 / 被拒 / 新增', 'num'], ['最近出现中可用', 'num'], ['独有可用', 'num'], '频率',
-        h('span', { class: 'sr-only' }, '操作')],
-      data.sources.flatMap(sourceRows),
-    )),
+    pageHead(
+      '来源管理',
+      '“输出有效”是本次脚本格式通过去重后的数量；“最近出现”是统计窗口内列出的代理数，两者统计口径不同。',
+      h('a', { class: 'btn quiet', href: '#/files' }, '编辑配置'),
+      reload,
+    ),
+    h('div', { class: 'summary-strip' },
+      h('div', { class: `flow-name ${collector.online ? 'on' : 'off'}` },
+        h('span', { class: 'dot', 'aria-hidden': 'true' }),
+        h('span', {}, collector.online
+          ? '采集流程在线（每 5 秒调度到期来源）'
+          : '采集流程离线（“立即运行”将在启动后执行）'),
+      ),
+      h('div', { class: 'summary-metrics' },
+        h('span', {}, '已启用 ', h('b', {}, fmt(activeCount))),
+        h('span', {}, '正常 ', h('b', { class: 'ok-text' }, fmt(okCount))),
+        h('span', {}, '异常/失败 ', h('b', { class: issueCount ? 'bad-text' : null }, fmt(issueCount))),
+        h('span', {}, '已停用 ', h('b', {}, fmt(offCount))),
+      ),
+    ),
+    h('div', { class: 'table-card' },
+      h('div', { class: 'table-wrap' }, table('stack',
+        ['来源', '状态', '最近一次', ['有效 / 被拒 / 新增', 'num'], ['最近出现中可用', 'num'], ['独有可用', 'num'], '频率',
+          h('span', { class: 'sr-only' }, '操作')],
+        data.sources.flatMap(sourceRows),
+      )),
+    ),
   );
   if (data.sources.some((src) => src.running_since)) every(5000, () => route({ refresh: true }));
 }
@@ -640,18 +812,25 @@ async function renderScripts(ctx) {
   document.title = '脚本 · 代理池管理';
   const rows = scripts.map((script) => h('tr', {},
     h('th', { scope: 'row' },
-      h('a', { href: scriptHref(script) }, h('code', {}, script.name)),
-      h('code', { class: 'block muted' }, script.path)),
-    h('td', { 'data-label': '类型' }, script.kind === 'builtin' ? '内置' : '自定义'),
-    h('td', { class: 'wide', 'data-label': '引用来源' }, script.sources.join('、') || '未引用'),
-    h('td', { 'data-label': '更新时间' }, timeEl(script.updated_at, absolute(script.updated_at))),
+      h('a', { class: 'addr', href: scriptHref(script) }, h('code', {}, script.name)),
+      h('code', { class: 'sub-line' }, script.path)),
+    h('td', { 'data-label': '类型' }, chip(script.kind === 'builtin' ? '内置' : '自定义', script.kind === 'builtin' ? 'soft' : 's-new')),
+    h('td', { class: 'wide', 'data-label': '引用来源' },
+      script.sources.length
+        ? h('span', { class: 'chips' }, script.sources.map((src) => chip(src, 'soft')))
+        : h('span', { class: 'muted' }, '未引用')),
+    h('td', { class: 'nowrap', 'data-label': '更新时间' }, timeEl(script.updated_at, absolute(script.updated_at))),
+    h('td', { class: 'actions' },
+      h('a', { class: 'btn quiet sm', href: scriptHref(script) }, script.kind === 'builtin' ? '查看' : '编辑'),
+    ),
   ));
   fill(els.view,
     pageHead('采集脚本', '管理采集代理的 Python 脚本，并查看每个脚本被哪些来源引用。',
       h('a', { class: 'btn primary', href: '#/scripts/new' }, '新建或上传脚本')),
     rows.length
-      ? h('div', { class: 'table-wrap' }, table('stack', ['脚本', '类型', '引用来源', '更新时间'], rows))
-      : h('p', { class: 'muted' }, '还没有采集脚本。'),
+      ? h('div', { class: 'table-card' },
+        h('div', { class: 'table-wrap' }, table('stack', ['脚本', '类型', '引用来源', '更新时间', h('span', { class: 'sr-only' }, '操作')], rows)))
+      : h('div', { class: 'card empty-state' }, h('p', {}, '还没有采集脚本。')),
   );
 }
 
@@ -674,48 +853,63 @@ async function renderScript(ctx, kind, name) {
   const builtin = kind === 'builtin';
   fill(els.view,
     h('a', { class: 'back', href: '#/scripts' }, '← 返回脚本列表'),
-    pageHead(script.name, builtin ? '内置脚本，复制为自定义脚本后即可编辑。' : '',
+    pageHead(script.name, builtin ? '内置只读脚本，复制为自定义脚本后即可自由编辑。' : '自定义采集脚本，可直接在线修改并保存。',
       builtin ? h('a', { class: 'btn primary', href: `#/scripts/new?copy=${encodeURIComponent(script.name)}` }, '复制为自定义脚本') : null),
-    h('section', { class: 'panel', 'aria-label': '来源配置' },
-      h('p', {}, '引用来源 ', script.sources.join('、') || '未引用'),
-      h('p', {}, '在 ', h('a', { href: '#/files' }, '来源配置'), ' 的对应来源中填写 ',
-        h('code', {}, `run: [python, ${script.path}]`), '，保存后可', h('a', { href: '#/dryrun' }, '试运行'), '。')),
+    h('section', { class: 'card', 'aria-label': '来源配置说明' },
+      h('dl', { class: 'facts compact' },
+        fact('类型', chip(builtin ? '内置脚本' : '自定义脚本', builtin ? 'soft' : 's-new')),
+        fact('路径', h('code', { class: 'code-pill' }, script.path)),
+        fact('引用来源', script.sources.length
+          ? h('span', { class: 'chips' }, script.sources.map((src) => chip(src, 'soft')))
+          : '未引用', 'wide'),
+      ),
+      h('p', { class: 'panel-sub' }, '在 ', h('a', { href: '#/files' }, '文件与导入'), ' 的对应来源中填写 ',
+        h('code', { class: 'code-pill' }, `run: [python, ${script.path}]`), '，保存后即可在 ', h('a', { href: '#/dryrun' }, '试运行'), ' 中验证输出。'),
+    ),
     builtin
-      ? h('label', { class: 'field' }, h('span', {}, '脚本内容'),
-        h('textarea', { class: 'script-code', rows: 19, wrap: 'off', readonly: true, spellcheck: 'false', value: script.text }))
+      ? h('section', { class: 'card' },
+        h('h2', {}, '脚本内容'),
+        h('textarea', { class: 'script-code', rows: 20, wrap: 'off', readonly: true, spellcheck: 'false', value: script.text }))
       : scriptForm(ctx, script),
   );
 }
 
 function scriptForm(ctx, script, original) {
   let revision = script?.revision;
-  const name = h('input', { id: 'script-name', type: 'text', placeholder: 'example.py', required: true,
-    maxlength: 66, spellcheck: 'false', autocomplete: 'off', value: original?.name || '' });
-  const editor = h('textarea', { id: 'script-code', class: 'script-code', rows: 19, wrap: 'off',
-    spellcheck: 'false', autocapitalize: 'off', value: script?.text ?? original?.text ?? '' });
+  const name = h('input', {
+    id: 'script-name', type: 'text', placeholder: 'example.py', required: true,
+    maxlength: 66, spellcheck: 'false', autocomplete: 'off', value: original?.name || '',
+  });
+  const editor = h('textarea', {
+    id: 'script-code', class: 'script-code', rows: 20, wrap: 'off',
+    spellcheck: 'false', autocapitalize: 'off', value: script?.text ?? original?.text ?? '',
+  });
   const error = h('p', { class: 'form-error', role: 'alert' });
   const save = h('button', { class: 'btn primary', type: 'submit' }, script ? '保存脚本' : '创建脚本');
-  const upload = h('input', { id: 'script-upload', type: 'file', accept: '.py', onchange: async () => {
-    const file = upload.files[0];
-    if (!file) return;
-    error.textContent = '';
-    save.disabled = upload.disabled = true;
-    try {
-      if (!/\.py$/i.test(file.name) || file.size > SCRIPT_LIMIT) {
-        error.textContent = '请选择至多 128 KiB 的 .py 文件';
-        return;
+  const upload = h('input', {
+    id: 'script-upload', type: 'file', accept: '.py',
+    onchange: async () => {
+      const file = upload.files[0];
+      if (!file) return;
+      error.textContent = '';
+      save.disabled = upload.disabled = true;
+      try {
+        if (!/\.py$/i.test(file.name) || file.size > SCRIPT_LIMIT) {
+          error.textContent = '请选择至多 128 KiB 的 .py 文件';
+          return;
+        }
+        const content = await file.arrayBuffer();
+        editor.value = new TextDecoder('utf-8', { fatal: true }).decode(content);
+        name.value = file.name.toLowerCase();
+        if (!SCRIPT_NAME.test(name.value)) name.focus();
+      } catch {
+        error.textContent = '无法读取脚本，请确认文件使用 UTF-8 编码';
+      } finally {
+        upload.value = '';
+        save.disabled = upload.disabled = false;
       }
-      const content = await file.arrayBuffer();
-      editor.value = new TextDecoder('utf-8', { fatal: true }).decode(content);
-      name.value = file.name.toLowerCase();
-      if (!SCRIPT_NAME.test(name.value)) name.focus();
-    } catch {
-      error.textContent = '无法读取脚本，请确认文件使用 UTF-8 编码';
-    } finally {
-      upload.value = '';
-      save.disabled = upload.disabled = false;
-    }
-  } });
+    },
+  });
   const remove = script ? h('button', {
     class: 'btn danger', type: 'button', disabled: script.sources.length > 0,
     onclick: async () => {
@@ -736,45 +930,48 @@ function scriptForm(ctx, script, original) {
     },
   }, '删除脚本') : null;
 
-  return h('form', { class: 'panel', onsubmit: async (event) => {
-    event.preventDefault();
-    error.textContent = '';
-    const filename = name.value.trim();
-    if (!script && !SCRIPT_NAME.test(filename)) {
-      error.textContent = '文件名须以小写字母或数字开头，可用小写字母、数字、下划线和连字符，并以 .py 结尾';
-      name.focus();
-      return;
-    }
-    if (new TextEncoder().encode(editor.value).length > SCRIPT_LIMIT) {
-      error.textContent = '脚本最大为 128 KiB';
-      return;
-    }
-    save.disabled = upload.disabled = true;
-    if (remove) remove.disabled = true;
-    try {
-      const result = script
-        ? await api(`scripts/custom/${encodeURIComponent(script.name)}`, { method: 'PUT', body: { text: editor.value, revision } })
-        : await api('scripts', { method: 'POST', body: { name: filename, text: editor.value } });
-      if (!ctx.current()) return;
-      notify(result.message);
-      if (script) revision = result.revision;
-      else location.hash = scriptHref({ kind: 'custom', name: result.name });
-    } catch (err) {
-      if (!ctx.current()) return;
-      if (err instanceof AuthError) failAction(err);
-      else error.textContent = err.message;
-    } finally {
-      save.disabled = upload.disabled = false;
-      if (remove) remove.disabled = script.sources.length > 0;
-    }
-  } },
+  return h('form', {
+    class: 'card',
+    onsubmit: async (event) => {
+      event.preventDefault();
+      error.textContent = '';
+      const filename = name.value.trim();
+      if (!script && !SCRIPT_NAME.test(filename)) {
+        error.textContent = '文件名须以小写字母或数字开头，可用小写字母、数字、下划线和连字符，并以 .py 结尾';
+        name.focus();
+        return;
+      }
+      if (new TextEncoder().encode(editor.value).length > SCRIPT_LIMIT) {
+        error.textContent = '脚本最大为 128 KiB';
+        return;
+      }
+      save.disabled = upload.disabled = true;
+      if (remove) remove.disabled = true;
+      try {
+        const result = script
+          ? await api(`scripts/custom/${encodeURIComponent(script.name)}`, { method: 'PUT', body: { text: editor.value, revision } })
+          : await api('scripts', { method: 'POST', body: { name: filename, text: editor.value } });
+        if (!ctx.current()) return;
+        notify(result.message);
+        if (script) revision = result.revision;
+        else location.hash = scriptHref({ kind: 'custom', name: result.name });
+      } catch (err) {
+        if (!ctx.current()) return;
+        if (err instanceof AuthError) failAction(err);
+        else error.textContent = err.message;
+      } finally {
+        save.disabled = upload.disabled = false;
+        if (remove) remove.disabled = script.sources.length > 0;
+      }
+    },
+  },
     script ? null : h('div', { class: 'inline-form script-fields' },
       h('label', { class: 'field', for: 'script-name' }, h('span', {}, '脚本文件名'), name),
-      h('label', { class: 'field', for: 'script-upload' }, h('span', {}, '选取文件（可选）'), upload)),
+      h('label', { class: 'field', for: 'script-upload' }, h('span', {}, '从本地 .py 文件导入（可选）'), upload)),
     h('label', { class: 'field', for: 'script-code' }, h('span', {}, '脚本内容'), editor),
     error,
-    h('div', { class: 'inline-form' }, save, remove,
-      script?.sources.length ? h('span', { class: 'muted' }, '移除来源配置中的引用后即可删除。') : null),
+    h('div', { class: 'form-actions' }, save, remove,
+      script?.sources.length ? h('span', { class: 'panel-sub' }, '移除来源配置中的引用后即可删除。') : null),
   );
 }
 
@@ -784,11 +981,12 @@ async function renderFiles(ctx) {
   const file = await api('sources/file');
   if (!ctx.current()) return;
   document.title = '文件与导入 · 代理池管理';
-  const yaml = h('textarea', { id: 'sources-file', rows: 18, spellcheck: 'false', value: file.text });
+  const yaml = h('textarea', { id: 'sources-file', class: 'code-editor', rows: 20, wrap: 'off', spellcheck: 'false', value: file.text });
   const save = h('button', { class: 'btn primary', type: 'button' }, '校验并保存来源配置');
-  const importText = h('textarea', { id: 'proxy-import', rows: 10, placeholder: '每行一个 host:port、http://host:port，或 JSON 对象' });
-  const protocol = h('select', {}, ['http', 'https', 'socks4', 'socks5'].map((p) => h('option', { value: p }, p)));
+  const importText = h('textarea', { id: 'proxy-import', class: 'code-editor', rows: 14, spellcheck: 'false', placeholder: '每行一个 host:port、http://host:port，或 JSON 对象' });
+  const protocol = h('select', { id: 'import-protocol' }, ['http', 'https', 'socks4', 'socks5'].map((p) => h('option', { value: p }, p)));
   const importButton = h('button', { class: 'btn primary', type: 'button' }, '导入并等待验证');
+
   save.addEventListener('click', async () => {
     save.disabled = true;
     try {
@@ -797,6 +995,7 @@ async function renderFiles(ctx) {
       yaml.value = (await api('sources/file')).text;
     } catch (error) { failAction(error); } finally { save.disabled = false; }
   });
+
   importButton.addEventListener('click', async () => {
     if (!importText.value.trim()) return notify('先粘贴代理清单', 'bad');
     importButton.disabled = true;
@@ -806,10 +1005,39 @@ async function renderFiles(ctx) {
       importText.value = '';
     } catch (error) { failAction(error); } finally { importButton.disabled = false; }
   });
+
   els.view.replaceChildren(
-    pageHead('文件与导入', '编辑来源配置或导入代理清单。', h('a', { class: 'btn', href: '#/scripts' }, '管理采集脚本')),
-    h('section', { class: 'panel' }, h('h2', {}, 'sources.yaml'), h('p', { class: 'muted' }, `当前文件：${file.path}`), yaml, save),
-    h('section', { class: 'panel' }, h('h2', {}, '导入代理清单'), h('p', { class: 'muted' }, '支持每行 host:port、protocol://host:port 或 JSON。导入后状态为待验证，验证通过后才会进入可用。'), h('div', { class: 'inline-form' }, h('label', { class: 'field' }, h('span', {}, '默认协议'), protocol), importButton), importText),
+    pageHead('文件与导入', '在线编辑 sources.yaml 来源配置，或批量导入静态代理清单。',
+      h('a', { class: 'btn', href: '#/scripts' }, '管理采集脚本')),
+    h('div', { class: 'files-grid' },
+      h('section', { class: 'card' },
+        h('div', { class: 'panel-head' },
+          h('div', { class: 'panel-head-left' },
+            h('h2', {}, 'sources.yaml'),
+            h('p', { class: 'panel-sub' }, '保存前会自动校验 YAML 格式与脚本引用，校验通过后立即生效。'),
+          ),
+          h('code', { class: 'code-pill' }, file.path),
+        ),
+        yaml,
+        h('div', { class: 'card-foot' },
+          h('span', { class: 'panel-sub' }, '修改后可在试运行页验证新来源输出'),
+          save,
+        ),
+      ),
+      h('section', { class: 'card' },
+        h('div', { class: 'panel-head' },
+          h('div', { class: 'panel-head-left' },
+            h('h2', {}, '批量导入代理清单'),
+            h('p', { class: 'panel-sub' }, '支持每行 host:port、protocol://host:port 或 JSON。导入后进入待验证队列。'),
+          ),
+        ),
+        importText,
+        h('div', { class: 'card-foot' },
+          h('label', { class: 'field', for: 'import-protocol' }, h('span', {}, '无前缀时的默认协议'), protocol),
+          importButton,
+        ),
+      ),
+    ),
   );
 }
 
@@ -822,17 +1050,17 @@ function sourceRows(src) {
   const name = encodeURIComponent(src.name);
 
   const runButton = h('button', {
-    class: 'btn', type: 'button', disabled: !src.enabled || !src.in_config || Boolean(src.running_since),
+    class: 'btn sm', type: 'button', disabled: !src.enabled || !src.in_config || Boolean(src.running_since),
     'aria-label': `立即运行 ${src.name}`,
     onclick: () => act(runButton, `sources/${name}/run`),
-  }, '立即运行');
+  }, '运行');
   const toggleButton = h('button', {
-    class: 'btn quiet', type: 'button', disabled: !src.in_config && !src.enabled,
+    class: 'btn quiet sm', type: 'button', disabled: !src.in_config && !src.enabled,
     'aria-label': `${src.enabled ? '停用' : '启用'} ${src.name}`,
     onclick: () => act(toggleButton, `sources/${name}/${src.enabled ? 'disable' : 'enable'}`),
   }, src.enabled ? '停用' : '启用');
   const historyButton = h('button', {
-    class: 'btn quiet', type: 'button', 'aria-expanded': String(open), 'aria-controls': detailId,
+    class: `btn sm ${open ? 'primary' : 'quiet'}`, type: 'button', 'aria-expanded': String(open), 'aria-controls': detailId,
     'aria-label': `${src.name} 的运行历史`,
     onclick: () => {
       if (open) state.expanded.delete(src.name);
@@ -843,7 +1071,7 @@ function sourceRows(src) {
 
   let next = null;
   if (src.enabled && src.in_config) {
-    next = h('span', { class: 'muted block' },
+    next = h('span', { class: 'sub-line' },
       src.next_run_at <= nowS() ? '等待执行' : ['下次 ', timeEl(src.next_run_at)]);
   }
 
@@ -852,24 +1080,28 @@ function sourceRows(src) {
       h('span', { class: 'source-name' }, src.name),
       h('span', { class: 'command' }, commandSummary(src.run))),
     h('td', { 'data-label': '状态' },
-      h('span', { class: 'chips' }, healthChip(src), src.running_since ? chip('运行中', 'soft') : null)),
+      h('span', { class: 'chips' }, healthChip(src), src.running_since ? chip('运行中', 's-new') : null)),
     h('td', { class: 'nowrap', 'data-label': '最近一次' }, run
       ? [timeEl(run.finished_at || run.started_at),
-        h('span', { class: 'muted block' }, run.finished_at ? `用时 ${run.finished_at - run.started_at} 秒` : '')]
-      : '还没运行过'),
-    h('td', { class: 'num', 'data-label': '输出有效 / 被拒 / 新增' },
+        h('span', { class: 'sub-line' }, run.finished_at ? `耗时 ${run.finished_at - run.started_at} 秒` : '')]
+      : h('span', { class: 'muted' }, '未运行')),
+    h('td', { class: 'num', 'data-label': '有效 / 被拒 / 新增' },
       run ? [h('span', { class: run.status === 'anomaly' ? 'bad-text' : null }, fmt(run.accepted)),
         ` / ${fmt(run.rejected)} / ${fmt(run.new_proxies)}`] : '—',
-      src.baseline != null ? h('span', { class: 'muted block' }, `平时约 ${fmt(src.baseline)}`) : null),
+      src.baseline != null ? h('span', { class: 'sub-line' }, `基准约 ${fmt(src.baseline)}`) : null),
     h('td', { class: 'num', 'data-label': '最近出现中可用' }, src.listed
-      ? [pct(src.listed_active / src.listed), h('span', { class: 'muted block' }, `${fmt(src.listed_active)} / ${fmt(src.listed)}（近一轮出现）`)]
+      ? [h('b', {}, pct(src.listed_active / src.listed)), h('span', { class: 'sub-line' }, `${fmt(src.listed_active)} / ${fmt(src.listed)}`)]
       : '—'),
     h('td', { class: 'num', 'data-label': '独有可用' }, fmt(src.unique_active)),
     h('td', { class: 'nowrap', 'data-label': '频率' }, `每 ${duration(src.every_s)}`, next),
     h('td', { class: 'actions' },
-      runButton, toggleButton,
-      h('a', { class: 'btn quiet', href: `#/dryrun?source=${name}`, 'aria-label': `试运行 ${src.name}` }, '试运行'),
-      historyButton),
+      h('div', { class: 'btn-group' },
+        runButton,
+        toggleButton,
+        h('a', { class: 'btn quiet sm', href: `#/dryrun?source=${name}`, 'aria-label': `试运行 ${src.name}` }, '试运行'),
+        historyButton,
+      ),
+    ),
   );
   if (!open) return [main];
   const box = h('div', { class: 'source-detail' }, h('p', { class: 'muted' }, '正在加载运行记录…'));
@@ -891,35 +1123,36 @@ async function loadSourceDetail(src, box) {
   const parts = [];
   if (src.health === 'anomaly' && src.enabled) {
     const accept = h('button', {
-      class: 'btn', type: 'button',
+      class: 'btn sm', type: 'button',
       onclick: () => act(accept, `sources/${encodeURIComponent(src.name)}/accept-baseline`),
-    }, '确认现在的数量正常');
+    }, '确认当前数量为新基准');
     parts.push(h('div', { class: 'note bad' },
-      h('p', {}, '最近一次的输出比平时少一半以上，多半是网站改版了，先检查脚本。如果来源本身就变小了，确认后以后按新的数量判断。'),
+      h('div', { class: 'note-body' },
+        h('p', {}, '最近一次的输出比平时少一半以上，多半是目标网站改版，建议先试运行排查脚本。如果来源规模确实缩小，可确认当前数量作为新基准。')),
       accept));
   } else if (src.health === 'failed' && src.enabled) {
     parts.push(h('div', { class: 'note bad' },
-      h('p', {}, '最近一次运行失败。点下面那次运行的“日志”看错误信息，已经输出的行照常入库了。')));
+      h('div', { class: 'note-body' },
+        h('p', {}, '最近一次运行失败。点击下方对应记录的“日志”查看报错信息，已输出的行仍会照常入库。'))));
   }
   parts.push(h('dl', { class: 'facts compact' },
-    fact('命令', h('code', {}, src.run.join(' '))),
-    fact('超时', `${src.timeout_s} 秒`),
+    fact('执行命令', h('code', {}, src.run.join(' ')), 'wide'),
+    fact('超时限制', `${src.timeout_s} 秒`),
     fact('环境变量', src.env.length ? src.env.join('、') : '无'),
   ));
 
   const logBox = h('div', { class: 'panel' });
   const rows = data.runs.map((run) => {
     const logButton = h('button', {
-      class: 'btn quiet', type: 'button',
+      class: 'btn quiet sm', type: 'button',
       onclick: async () => {
         logButton.disabled = true;
         try {
           const detail = await api(`runs/${run.id}`);
           logBox.replaceChildren(
-            h('h3', {}, `${absolute(run.started_at)} 的日志`),
-            h('pre', { class: 'log', tabindex: 0 }, detail.log || '这次运行没有写任何日志。'),
+            terminalBlock(`${src.name} · ${absolute(run.started_at)} 运行日志`, detail.log || '这次运行没有写任何日志。'),
           );
-          logBox.querySelector('h3').scrollIntoView({ block: 'nearest' });
+          logBox.scrollIntoView({ block: 'nearest' });
         } catch (error) {
           failAction(error);
         } finally {
@@ -931,22 +1164,22 @@ async function loadSourceDetail(src, box) {
       ? run.reject_reasons[0].label
       : run.reject_reasons.map((r) => `${r.label} ${fmt(r.count)}`).join('，');
     return h('tr', {},
-      h('td', { 'data-label': '开始' }, timeEl(run.started_at, absolute(run.started_at))),
+      h('td', { class: 'nowrap', 'data-label': '开始' }, timeEl(run.started_at, absolute(run.started_at))),
       h('td', { 'data-label': '结果' }, runChip(run)),
       h('td', { class: 'num', 'data-label': '退出码' }, exitText(run)),
       h('td', { class: 'num', 'data-label': '输出' }, fmt(run.output_lines)),
       h('td', { class: 'num', 'data-label': '有效' }, fmt(run.accepted)),
       h('td', { 'data-label': '被拒' }, h('span', { class: 'num' }, fmt(run.rejected)),
-        reasons ? h('span', { class: 'muted block' }, reasons) : null),
+        reasons ? h('span', { class: 'sub-line' }, reasons) : null),
       h('td', { class: 'num', 'data-label': '新增' }, fmt(run.new_proxies)),
-      h('td', { class: 'num', 'data-label': '用时' }, run.finished_at ? `${run.finished_at - run.started_at} 秒` : '—'),
+      h('td', { class: 'num', 'data-label': '耗时' }, run.finished_at ? `${run.finished_at - run.started_at} 秒` : '—'),
       h('td', { class: 'actions' }, logButton),
     );
   });
   parts.push(rows.length
-    ? h('div', { class: 'table-wrap' }, table('stack',
-      ['开始', '结果', ['退出码', 'num'], ['输出', 'num'], ['有效', 'num'], '被拒', ['新增', 'num'], ['用时', 'num'],
-        h('span', { class: 'sr-only' }, '日志')], rows))
+    ? h('div', { class: 'table-card' }, h('div', { class: 'table-wrap' }, table('stack',
+      ['开始时间', '结果', ['退出码', 'num'], ['输出', 'num'], ['有效', 'num'], '被拒', ['新增', 'num'], ['耗时', 'num'],
+        h('span', { class: 'sr-only' }, '日志')], rows)))
     : h('p', { class: 'muted' }, '还没有运行记录。'));
   parts.push(logBox);
   box.replaceChildren(...parts);
@@ -970,12 +1203,12 @@ async function renderDryrun(ctx) {
     },
   }, sources.map((src) => h('option', { value: src.name, selected: src.name === wanted },
     src.enabled ? src.name : `${src.name}（已停用）`)));
-  const button = h('button', { class: 'btn primary', type: 'submit', disabled: !sources.length }, '试运行');
-  const progress = h('p', { class: 'muted', role: 'status' });
+  const button = h('button', { class: 'btn primary', type: 'submit', disabled: !sources.length }, '开始试运行');
+  const progress = h('p', { class: 'panel-sub', role: 'status' });
   const result = h('div', { class: 'dry-result' });
 
   const form = h('form', {
-    class: 'inline-form',
+    class: 'card',
     onsubmit: async (event) => {
       event.preventDefault();
       const source = sources.find((src) => src.name === select.value);
@@ -985,7 +1218,7 @@ async function renderDryrun(ctx) {
       result.replaceChildren();
       const started = Date.now();
       const tick = () => {
-        progress.textContent = `正在运行 ${source.name}，已用 ${Math.round((Date.now() - started) / 1000)} 秒，最长 ${source.timeout_s} 秒`;
+        progress.textContent = `正在执行 ${source.name}，已用 ${Math.round((Date.now() - started) / 1000)} 秒，超时上限 ${source.timeout_s} 秒…`;
       };
       tick();
       const timer = setInterval(tick, 1000);
@@ -1002,7 +1235,7 @@ async function renderDryrun(ctx) {
           return;
         }
         progress.textContent = '';
-        result.replaceChildren(h('p', { class: 'form-error', role: 'alert' }, error.message));
+        result.replaceChildren(h('div', { class: 'note bad', role: 'alert' }, h('div', { class: 'note-body' }, h('p', {}, error.message))));
       } finally {
         clearInterval(timer);
         button.disabled = false;
@@ -1010,14 +1243,16 @@ async function renderDryrun(ctx) {
       }
     },
   },
-    h('label', { class: 'field', for: 'dry-source' }, h('span', {}, '来源'), select),
-    button,
+    h('div', { class: 'inline-form' },
+      h('label', { class: 'field', for: 'dry-source' }, h('span', {}, '选择已登记的来源'), select),
+      button,
+    ),
+    progress,
   );
 
   els.view.replaceChildren(
-    pageHead('试运行', '执行一个已登记的来源脚本，但不入库，逐行列出通过和被拒的行。新脚本先在 sources.yaml 里写 enabled: false，在这里确认没问题再启用。'),
+    pageHead('试运行', '执行已登记的来源脚本但不写入数据库，逐行检验格式通过与被拒原因。新脚本建议先设为 enabled: false，测试确认后再启用。'),
     form,
-    progress,
     result,
   );
   if (state.dryrun && state.dryrun.source === select.value) showDryResult(result, state.dryrun, sources);
@@ -1037,14 +1272,14 @@ function showDryResult(box, report, sources) {
 
   const warnings = [];
   if (report.timed_out) warnings.push('超时被终止。正式运行时这次记为失败，已经输出的行照常入库。');
-  else if (report.exit_code == null) warnings.push('脚本没能启动，看下面的日志。');
+  else if (report.exit_code == null) warnings.push('脚本没能启动，请检查下方标准错误日志。');
   else if (report.exit_code !== 0) warnings.push('退出码不是 0。正式运行时这次记为失败，已经输出的行照常入库。');
-  if (sum.lines === 0 && report.exit_code === 0) warnings.push('输出 0 行。正式运行时会按异常处理，多半是网站改版了。');
+  if (sum.lines === 0 && report.exit_code === 0) warnings.push('输出 0 行。正式运行时会按异常处理，多半是目标网站改版。');
   if (report.truncated) warnings.push('输出超过 20 万行，后面的行没有处理。');
 
   const enable = source && !source.enabled
     ? h('button', {
-      class: 'btn primary', type: 'button',
+      class: 'btn primary sm', type: 'button',
       onclick: async () => {
         enable.disabled = true;
         try {
@@ -1095,50 +1330,62 @@ function showDryResult(box, report, sources) {
     const visible = report.rows.filter(matches);
     const shown = visible.slice(0, limit);
     const more = visible.length > limit
-      ? h('button', { class: 'btn', type: 'button', onclick: () => { limit += ROW_BATCH; draw(); } },
-        `再显示 ${Math.min(ROW_BATCH, visible.length - limit)} 行`)
+      ? h('div', {}, h('button', { class: 'btn', type: 'button', onclick: () => { limit += ROW_BATCH; draw(); } },
+        `再显示 ${Math.min(ROW_BATCH, visible.length - limit)} 行`))
       : null;
     fill(rowsBox,
       shown.length
-        ? h('div', { class: 'table-wrap' }, table('stack', [['行', 'num'], '脚本输出', '结果'], shown.map(dryRow)))
+        ? h('div', { class: 'table-card' }, h('div', { class: 'table-wrap' }, table('stack', [['行', 'num'], '脚本输出', '解析结果'], shown.map(dryRow))))
         : h('p', { class: 'muted' }, '没有符合条件的行。'),
       more,
     );
   };
 
   fill(box,
-    h('h2', { tabindex: -1 }, `试运行结果：${report.source}`),
-    h('div', { class: 'dry-meta' },
-      exit,
-      h('span', {}, `用时 ${millis(report.duration_ms)}`),
-      h('span', {}, `输出 ${fmt(sum.lines)} 行`),
-      h('code', { class: 'muted' }, report.command.join(' ')),
-    ),
-    warnings.length || enable
-      ? h('div', { class: `note${warnings.length ? ' bad' : ''}` }, warnings.map((w) => h('p', {}, w)),
-        enable ? h('p', {}, '确认输出没问题后可以直接启用，之后按 sources.yaml 里的频率运行。') : null, enable)
-      : null,
-    h('dl', { class: 'tally' },
-      h('div', {}, h('dt', {}, '通过'), h('dd', {}, fmt(sum.accepted))),
-      h('div', { class: sum.rejected ? 'bad' : null }, h('dt', {}, '被拒'), h('dd', {}, fmt(sum.rejected))),
-      h('div', {}, h('dt', {}, '重复'), h('dd', {}, fmt(sum.duplicates))),
-      h('div', {}, h('dt', {}, '新代理'), h('dd', {}, fmt(sum.new))),
-      h('div', {}, h('dt', {}, '已在池中'), h('dd', {}, fmt(sum.known))),
+    h('section', { class: 'card' },
+      h('div', { class: 'panel-head' },
+        h('h2', { tabindex: -1 }, `试运行结果：${report.source}`),
+        h('div', { class: 'dry-meta' },
+          exit,
+          h('span', { class: 'muted' }, `用时 ${millis(report.duration_ms)}`),
+          h('span', { class: 'muted' }, `输出 ${fmt(sum.lines)} 行`),
+        ),
+      ),
+      h('code', { class: 'code-pill' }, report.command.join(' ')),
+      warnings.length || enable
+        ? h('div', { class: `note${warnings.length ? ' bad' : ''}` },
+          h('div', { class: 'note-body' },
+            warnings.map((w) => h('p', {}, w)),
+            enable ? h('p', {}, '确认输出没问题后可以直接启用，之后按 sources.yaml 里的频率自动运行。') : null,
+          ),
+          enable)
+        : null,
+      h('dl', { class: 'tally' },
+        h('div', {}, h('dt', {}, '通过'), h('dd', { class: 'ok-text' }, fmt(sum.accepted))),
+        h('div', { class: sum.rejected ? 'bad' : null }, h('dt', {}, '被拒'), h('dd', {}, fmt(sum.rejected))),
+        h('div', {}, h('dt', {}, '重复'), h('dd', {}, fmt(sum.duplicates))),
+        h('div', {}, h('dt', {}, '新代理'), h('dd', {}, fmt(sum.new))),
+        h('div', {}, h('dt', {}, '已在池中'), h('dd', {}, fmt(sum.known))),
+      ),
     ),
     report.reasons.length || report.notes.length
-      ? h('section', { class: 'panel', 'aria-labelledby': 'h-reasons' },
-        h('h3', { id: 'h-reasons' }, '被拒原因和提醒'),
-        h('p', { class: 'muted' }, '点一个原因只看对应的行，再点一次取消。'),
+      ? h('section', { class: 'card', 'aria-labelledby': 'h-reasons' },
+        h('div', { class: 'panel-head' },
+          h('div', { class: 'panel-head-left' },
+            h('h3', { id: 'h-reasons' }, '被拒原因和提醒'),
+            h('p', { class: 'panel-sub' }, '点击某个标签仅筛选对应行，再次点击取消筛选。'),
+          ),
+        ),
         reasonBar)
       : null,
-    h('section', { class: 'panel', 'aria-labelledby': 'h-stderr' },
-      h('h3', { id: 'h-stderr' }, '标准错误'),
-      h('pre', { class: 'log', tabindex: 0 }, report.log || '脚本没有写日志。')),
-    h('section', { class: 'panel', 'aria-labelledby': 'h-rows' },
+    h('section', { class: 'card', 'aria-labelledby': 'h-stderr' },
+      h('h3', { id: 'h-stderr' }, '标准错误输出'),
+      terminalBlock('stderr', report.log || '脚本没有写日志。')),
+    h('section', { class: 'card', 'aria-labelledby': 'h-rows' },
       h('div', { class: 'panel-head' },
-        h('h3', { id: 'h-rows' }, '逐行结果'),
+        h('h3', { id: 'h-rows' }, '逐行解析结果'),
         report.rows.length < sum.lines
-          ? h('p', { class: 'muted' }, `只列出 ${fmt(report.rows.length)} 行：被拒、重复和有提醒的优先，其余按顺序补足。`)
+          ? h('p', { class: 'panel-sub' }, `仅展示 ${fmt(report.rows.length)} 行：优先展示被拒、重复与有提醒的行。`)
           : null),
       segmentBar,
       rowsBox),
@@ -1151,7 +1398,7 @@ function dryRow(row) {
   if (row.status === 'rejected') {
     result = [chip(row.label, 'bad'), row.detail ? h('span', { class: 'detail' }, row.detail) : null];
   } else if (row.status === 'duplicate') {
-    result = [chip('重复', 'off'), h('span', { class: 'detail' }, '和前面某一行是同一个代理，只算一次')];
+    result = [chip('重复', 'off'), h('span', { class: 'detail' }, '和前面某一行是同一个代理，只计一次')];
   } else {
     const p = row.proxy;
     result = [
@@ -1170,7 +1417,7 @@ function dryRow(row) {
   return h('tr', {},
     h('td', { class: 'num wide', 'data-label': '行' }, row.n),
     h('td', { class: 'wide', 'data-label': '脚本输出' }, h('code', { class: 'raw' }, row.raw)),
-    h('td', { class: 'wide', 'data-label': '结果' }, h('div', { class: 'result-cell' }, result, notes)),
+    h('td', { class: 'wide', 'data-label': '解析结果' }, h('div', { class: 'result-cell' }, result, notes)),
   );
 }
 
@@ -1202,34 +1449,44 @@ async function renderProxies(ctx) {
   document.title = '代理 · 代理池管理';
 
   const current = (key) => ctx.query.get(key) || '';
+  const hasActiveFilters = ['status', 'protocol', 'https', 'country', 'exit_ip', 'q', 'sort'].some((k) => Boolean(current(k)));
   const selectField = (key, label, options) => {
     const id = `filter-${key}`;
     return h('label', { class: 'field', for: id }, h('span', {}, label),
       h('select', { id, onchange: (event) => { location.hash = proxiesHref({ [key]: event.target.value }); } },
         options.map(([value, text]) => h('option', { value, selected: current(key) === value }, text))));
   };
-  const search = h('input', { id: 'filter-q', type: 'search', value: current('q'), placeholder: '例如 203.0.113', maxlength: 100 });
+  const search = h('input', {
+    id: 'filter-q', type: 'search', value: current('q'), placeholder: '例如 203.0.113', maxlength: 100,
+    onkeydown: (e) => {
+      if (e.key === 'Enter' && (e.isComposing || e.keyCode === 229)) e.preventDefault();
+    },
+  });
 
-  const filters = h('div', { class: 'filters' },
-    h('nav', { class: 'segmented', 'aria-label': '按状态筛选' },
-      [['', '全部'], ...STATUS_ORDER.map((st) => [st, LABELS.status[st]])].map(([value, label]) => h('a', {
-        href: proxiesHref({ status: value }), 'aria-current': current('status') === value ? 'true' : null,
-      }, label))),
+  const filters = h('section', { class: 'filter-card', 'aria-label': '筛选条件' },
+    h('div', { class: 'filter-top' },
+      h('nav', { class: 'segmented', 'aria-label': '按状态筛选' },
+        [['', '全部'], ...STATUS_ORDER.map((st) => [st, LABELS.status[st]])].map(([value, label]) => h('a', {
+          href: proxiesHref({ status: value }), 'aria-current': current('status') === value ? 'true' : null,
+        }, label))),
+      hasActiveFilters ? h('a', { class: 'btn quiet sm', href: '#/proxies' }, '重置筛选') : null,
+    ),
     h('div', { class: 'filter-row' },
       selectField('protocol', '协议', [['', '全部'], ['http', 'http'], ['https', 'https'], ['socks4', 'socks4'], ['socks5', 'socks5']]),
       selectField('https', 'HTTPS', [['', '全部'], ['yes', '支持'], ['no', '不支持'], ['unknown', '未测']]),
-      selectField('country', '来源标注的国家', [['', '全部'], ...data.countries.map((c) => [c, c])]),
-      selectField('sort', '排序', SORTS.map(([value, text]) => [value === 'recent' ? '' : value, text])),
+      selectField('country', '标注国家', [['', '全部'], ...data.countries.map((c) => [c, c])]),
+      selectField('sort', '排序方式', SORTS.map(([value, text]) => [value === 'recent' ? '' : value, text])),
       h('form', {
         class: 'inline-form', role: 'search',
         onsubmit: (event) => { event.preventDefault(); location.hash = proxiesHref({ q: search.value.trim() }); },
       },
-        h('label', { class: 'field', for: 'filter-q' }, h('span', {}, '地址或出口 IP 开头'), search),
-        h('button', { class: 'btn', type: 'submit' }, '搜索')),
+        h('label', { class: 'field', for: 'filter-q' }, h('span', {}, '地址或出口 IP 前缀'), search),
+        h('button', { class: 'btn primary', type: 'submit' }, '搜索')),
     ),
     current('exit_ip')
-      ? h('p', { class: 'chips' }, chip(`出口 IP ${current('exit_ip')}`, 'soft'),
-        h('a', { href: proxiesHref({ exit_ip: '' }) }, '取消这个条件'))
+      ? h('div', { class: 'chips' },
+        chip(`出口 IP：${current('exit_ip')}`, 's-new'),
+        h('a', { class: 'btn quiet sm', href: proxiesHref({ exit_ip: '' }) }, '清除此条件'))
       : null,
   );
 
@@ -1241,40 +1498,52 @@ async function renderProxies(ctx) {
     h('th', { scope: 'row' },
       h('a', { class: 'addr', href: `#/proxies/${p.id}` }, h('code', {}, address(p))),
       p.username || p.rotating
-        ? h('span', { class: 'chips' }, p.username ? chip('需认证', 'soft') : null, p.rotating ? chip('隧道', 'soft') : null)
+        ? h('span', { class: 'chips sub-line' }, p.username ? chip('需认证', 'soft') : null, p.rotating ? chip('隧道', 'soft') : null)
         : null),
     h('td', { 'data-label': '状态' }, statusChip(p.status),
-      p.fail_streak && p.status !== 'active' ? h('span', { class: 'muted block' }, `连续失败 ${p.fail_streak} 次`) : null),
+      p.fail_streak && p.status !== 'active' ? h('span', { class: 'sub-line' }, `连败 ${p.fail_streak} 次`) : null),
     h('td', { 'data-label': 'HTTPS' }, httpsLabel(p.https)),
-    h('td', { 'data-label': '出口 IP' }, p.exit_ip ? h('code', {}, p.exit_ip) : '—',
-      p.exit_ip && p.exit_ip !== p.host ? h('span', { class: 'muted block' }, '和入口不同') : null),
-    h('td', { 'data-label': '国家' }, p.country || '—'),
-    h('td', { class: 'num', 'data-label': '延迟' }, millis(p.latency_ms)),
+    h('td', { 'data-label': '出口 IP' }, p.exit_ip ? h('code', {}, p.exit_ip) : h('span', { class: 'muted' }, '—'),
+      p.exit_ip && p.exit_ip !== p.host ? h('span', { class: 'sub-line' }, '与入口不同') : null),
+    h('td', { 'data-label': '国家' }, p.country ? chip(p.country, 'soft') : h('span', { class: 'muted' }, '—')),
+    h('td', { class: 'num', 'data-label': '延迟' }, latencyEl(p.latency_ms)),
     h('td', { class: 'num', 'data-label': '成功率' }, pct(p.success_rate)),
-    h('td', { 'data-label': '上次检查' }, timeEl(p.last_check_at)),
-    h('td', { 'data-label': '下次检查' }, nextCheck(p)),
+    h('td', { class: 'nowrap', 'data-label': '上次检查' }, timeEl(p.last_check_at)),
+    h('td', { class: 'nowrap', 'data-label': '下次检查' }, nextCheck(p)),
   ));
 
+  const tableSection = rows.length
+    ? h('section', { class: 'table-card' },
+      h('div', { class: 'table-toolbar', role: 'status' },
+        h('span', {}, `共 ${fmt(data.total)} 个代理，当前显示第 ${fmt(from)} – ${fmt(to)} 个`),
+        h('span', { class: 'num' }, `第 ${fmt(page)} / ${fmt(pages)} 页`),
+      ),
+      h('div', { class: 'table-wrap' }, table('stack',
+        ['代理地址', '状态', 'HTTPS', '出口 IP', '国家', ['延迟', 'num'], ['成功率', 'num'], '上次检查', '下次检查'], rows)),
+      pages > 1
+        ? h('div', { class: 'table-footer' },
+          h('span', { class: 'panel-sub' }, `每页 ${PAGE_SIZE} 条`),
+          h('nav', { class: 'pager', 'aria-label': '分页' },
+            page > 1 ? h('a', { class: 'btn sm', href: proxiesHref({ page: String(page - 1) }) }, '← 上一页') : h('button', { class: 'btn sm', type: 'button', disabled: true }, '← 上一页'),
+            h('span', { class: 'muted num' }, `${fmt(page)} / ${fmt(pages)}`),
+            page < pages ? h('a', { class: 'btn sm', href: proxiesHref({ page: String(page + 1) }) }, '下一页 →') : h('button', { class: 'btn sm', type: 'button', disabled: true }, '下一页 →'),
+          ))
+        : null,
+    )
+    : h('div', { class: 'card empty-state' },
+      h('p', {}, '没有符合当前筛选条件的代理。'),
+      h('a', { class: 'btn', href: '#/proxies' }, '清除所有条件'),
+    );
+
   fill(els.view,
-    pageHead('代理', '按状态、协议、国家和出口 IP 查找代理，点地址看检查记录。'),
+    pageHead('代理节点', '按状态、协议、国家和出口 IP 检索代理，点击任意地址查看详细检查历史。'),
     filters,
-    h('p', { class: 'muted', role: 'status' },
-      data.total ? `共 ${fmt(data.total)} 个，这是第 ${fmt(from)} 到 ${fmt(to)} 个` : '没有符合条件的代理。'),
-    rows.length
-      ? h('div', { class: 'table-wrap' }, table('stack',
-        ['代理', '状态', 'HTTPS', '出口 IP', '国家', ['延迟', 'num'], ['成功率', 'num'], '上次检查', '下次检查'], rows))
-      : h('p', {}, h('a', { href: '#/proxies' }, '清除所有条件')),
-    pages > 1
-      ? h('nav', { class: 'pager', 'aria-label': '分页' },
-        page > 1 ? h('a', { class: 'btn', href: proxiesHref({ page: String(page - 1) }) }, '上一页') : h('span'),
-        h('span', { class: 'muted' }, `第 ${fmt(page)} / ${fmt(pages)} 页`),
-        page < pages ? h('a', { class: 'btn', href: proxiesHref({ page: String(page + 1) }) }, '下一页') : h('span'))
-      : null,
+    tableSection,
   );
 }
 
 function nextCheck(p) {
-  if (p.status === 'banned') return '不再检查';
+  if (p.status === 'banned') return h('span', { class: 'muted' }, '不再检查');
   if (p.next_check_at == null) return '—';
   if (p.next_check_at <= nowS()) return h('span', { class: 'bad-text' }, '已到期');
   return timeEl(p.next_check_at);
@@ -1284,6 +1553,7 @@ async function renderProxyDetail(ctx, id) {
   const data = await api(`proxies/${id}`);
   if (!ctx.current()) return;
   const p = data.proxy;
+  const addr = address(p);
   document.title = `${p.host}:${p.port} · 代理池管理`;
   const path = `proxies/${p.id}`;
 
@@ -1296,98 +1566,105 @@ async function renderProxyDetail(ctx, id) {
     : h('button', {
       class: 'btn danger', type: 'button',
       onclick: async () => {
-        const reason = await askBanReason(address(p));
+        const reason = await askBanReason(addr);
         if (reason != null) await act(ban, `${path}/ban`, { reason });
       },
     }, '拉黑');
 
   const checks = data.checks;
   const ok = checks.filter((c) => c.result === 'ok').length;
+  const failed = checks.filter((c) => c.result === 'failed').length;
+  const tampered = checks.filter((c) => c.result === 'tampered').length;
   const sameExit = data.same_exit_ip
-    ? h('a', { href: proxiesHref({ exit_ip: p.exit_ip }, '') }, `还有 ${fmt(data.same_exit_ip)} 个代理用这个出口`)
+    ? h('a', { class: 'sub-line', href: proxiesHref({ exit_ip: p.exit_ip }, '') }, `还有 ${fmt(data.same_exit_ip)} 个代理共用此出口`)
     : null;
 
   els.view.replaceChildren(
     h('a', { class: 'back', href: `#/proxies${state.listQuery ? `?${state.listQuery}` : ''}` }, '← 返回代理列表'),
-    h('div', { class: 'page-head' },
-      h('div', {},
-        h('div', { class: 'detail-head' }, h('h1', {}, address(p)), statusChip(p.status)),
+    h('section', { class: 'detail-card' },
+      h('div', { class: 'panel-head-left' },
+        h('div', { class: 'detail-head' }, h('h1', {}, addr), statusChip(p.status), copyButton(addr)),
         p.ban_reason ? h('p', { class: 'bad-text' }, p.ban_reason) : null),
-      h('div', { class: 'actions' }, recheck, ban)),
-    h('dl', { class: 'facts' },
-      fact('出口 IP', p.exit_ip ? [h('code', {}, p.exit_ip), sameExit ? h('span', { class: 'block' }, sameExit) : null] : '还没测出'),
-      fact('HTTPS', httpsLabel(p.https)),
-      fact('延迟', millis(p.latency_ms)),
-      fact('成功率', pct(p.success_rate)),
-      fact('连续失败', `${fmt(p.fail_streak)} 次`),
-      fact('冷却档位', p.cool_level ? `第 ${p.cool_level} 档` : '—'),
-      fact('上次检查', timeEl(p.last_check_at)),
-      fact('下次检查', nextCheck(p)),
-      fact('上次可用', timeEl(p.last_ok_at)),
-      fact('首次发现', timeEl(p.first_seen_at)),
-      fact('最近被来源列出', timeEl(p.last_seen_at)),
-      fact('来源标注', [p.country || '未标国家', p.anonymity ? `，${p.anonymity}` : '']),
-      p.username ? fact('用户名', h('code', {}, p.username)) : null,
-      p.has_password ? fact('密码', '已保存，不在界面上显示') : null,
-      p.rotating ? fact('类型', '隧道代理，每次请求换出口') : null,
+      h('div', { class: 'actions' }, recheck, ban),
     ),
-    h('section', { class: 'panel', 'aria-labelledby': 'h-tiles' },
+    h('section', { class: 'card', 'aria-label': '代理属性' },
+      h('dl', { class: 'facts' },
+        fact('出口 IP', p.exit_ip ? [h('code', {}, p.exit_ip), sameExit] : '尚未测出'),
+        fact('HTTPS', httpsText(p.https)),
+        fact('最近延迟', latencyEl(p.latency_ms)),
+        fact('历史成功率', pct(p.success_rate)),
+        fact('连续失败', `${fmt(p.fail_streak)} 次`, p.fail_streak > 0 ? 'bad' : null),
+        fact('冷却档位', p.cool_level ? `第 ${p.cool_level} 档` : '—'),
+        fact('上次检查', timeEl(p.last_check_at)),
+        fact('下次检查', nextCheck(p)),
+        fact('上次可用', timeEl(p.last_ok_at)),
+        fact('首次发现', timeEl(p.first_seen_at)),
+        fact('最近被来源列出', timeEl(p.last_seen_at)),
+        fact('来源标注', [p.country || '未标国家', p.anonymity ? ` · ${p.anonymity}` : '']),
+        p.username ? fact('用户名', h('code', {}, p.username)) : null,
+        p.has_password ? fact('密码', '已保存，不在界面明文展示') : null,
+        p.rotating ? fact('类型', '隧道代理（每次请求换出口）') : null,
+      ),
+    ),
+    h('section', { class: 'card', 'aria-labelledby': 'h-tiles' },
       h('div', { class: 'panel-head' },
-        h('h2', { id: 'h-tiles' }, `最近 ${fmt(checks.length)} 次检查`),
+        h('h2', { id: 'h-tiles' }, `最近 ${fmt(checks.length)} 次检查状态`),
         h('p', { class: 'tile-legend' },
           h('span', {}, h('i', { class: 'seg-active' }), `通过 ${ok}`),
-          h('span', {}, h('i', { class: 'seg-banned' }), `失败 ${checks.filter((c) => c.result === 'failed').length}`),
-          h('span', {}, h('i', { style: { background: 'var(--ink)' } }), `篡改 ${checks.filter((c) => c.result === 'tampered').length}`))),
+          h('span', {}, h('i', { class: 'seg-banned' }), `失败 ${failed}`),
+          h('span', {}, h('i', { class: 'seg-tampered' }), `篡改 ${tampered}`))),
       checks.length
-        ? h('div', { role: 'img', 'aria-label': `从左到右由旧到新，通过 ${ok} 次，没通过 ${checks.length - ok} 次` },
+        ? h('div', { role: 'img', 'aria-label': `从左到右由旧到新，通过 ${ok} 次，未通过 ${checks.length - ok} 次` },
           h('ol', { class: 'tiles', 'aria-hidden': 'true' }, [...checks].reverse().map((c) => h('li', {
-            class: `t-${c.result}`, title: `${absolute(c.checked_at)} ${LABELS.check[c.result] || c.result}`,
+            class: `t-${c.result}`, title: `${absolute(c.checked_at)} · ${LABELS.check[c.result] || c.result}`,
           }))))
         : h('p', { class: 'muted' }, '还没有检查记录。'),
     ),
     h('div', { class: 'split' },
-      h('section', { class: 'panel', 'aria-labelledby': 'h-sources' },
+      h('section', { class: 'card', 'aria-labelledby': 'h-sources' },
         h('h2', { id: 'h-sources' }, '列出它的来源'),
         data.sources.length
-          ? table('', ['来源', '首次列出', '最近列出'], data.sources.map((src) => h('tr', {},
-            h('th', { scope: 'row' }, src.source),
+          ? h('div', { class: 'table-wrap' }, table('', ['来源', '首次列出', '最近列出'], data.sources.map((src) => h('tr', {},
+            h('th', { scope: 'row' }, h('code', {}, src.source)),
             h('td', { 'data-label': '首次列出' }, timeEl(src.first_seen_at)),
-            h('td', { 'data-label': '最近列出' }, timeEl(src.last_seen_at)))))
+            h('td', { 'data-label': '最近列出' }, timeEl(src.last_seen_at))))))
           : h('p', { class: 'muted' }, '没有来源记录。')),
-      h('section', { class: 'panel', 'aria-labelledby': 'h-cooldowns' },
-        h('h2', { id: 'h-cooldowns' }, '按域名暂停'),
-        h('p', { class: 'muted' }, '爬虫回报 blocked 后，这个出口 IP 对该域名暂停，对其他域名照常可用。'),
+      h('section', { class: 'card', 'aria-labelledby': 'h-cooldowns' },
+        h('div', { class: 'panel-head-left' },
+          h('h2', { id: 'h-cooldowns' }, '按域名暂停'),
+          h('p', { class: 'panel-sub' }, '爬虫回报 blocked 后仅对该域名暂停，其余域名不受影响。'),
+        ),
         data.cooldowns.length
-          ? table('', ['域名', '暂停到', '原因'], data.cooldowns.map((c) => h('tr', {},
-            h('th', { scope: 'row' }, c.domain),
-            h('td', { 'data-label': '暂停到' }, timeEl(c.until, `${clock(c.until)}（${relative(c.until)}）`)),
-            h('td', { 'data-label': '原因' }, c.reason || '—'))))
-          : h('p', {}, '没有暂停的域名。')),
+          ? h('div', { class: 'table-wrap' }, table('', ['域名', '暂停至', '原因'], data.cooldowns.map((c) => h('tr', {},
+            h('th', { scope: 'row' }, h('code', {}, c.domain)),
+            h('td', { 'data-label': '暂停至' }, timeEl(c.until, `${clock(c.until)}（${relative(c.until)}）`)),
+            h('td', { 'data-label': '原因' }, c.reason || '—')))))
+          : h('p', { class: 'muted' }, '当前没有被暂停的域名。')),
     ),
-    h('section', { class: 'panel', 'aria-labelledby': 'h-checks' },
-      h('h2', { id: 'h-checks' }, '检查记录'),
+    h('section', { class: 'card', 'aria-labelledby': 'h-checks' },
+      h('h2', { id: 'h-checks' }, '检查明细记录'),
       checksTable(checks)),
   );
 }
 
 function checksTable(checks) {
-  if (!checks.length) return h('p', { class: 'muted' }, '还没有检查记录。验证流程会按下次检查时间处理它。');
+  if (!checks.length) return h('p', { class: 'muted' }, '还没有检查记录。验证流程会按下次检查时间自动处理。');
   const box = h('div', { class: 'panel' });
   let limit = 30;
   const draw = () => {
     const rows = checks.slice(0, limit).map((c) => h('tr', {},
-      h('td', { 'data-label': '时间' }, timeEl(c.checked_at, absolute(c.checked_at))),
+      h('td', { class: 'nowrap', 'data-label': '时间' }, timeEl(c.checked_at, absolute(c.checked_at))),
       h('td', { 'data-label': '结果' }, chip(LABELS.check[c.result] || c.result, c.result === 'ok' ? 'ok' : 'bad')),
-      h('td', { 'data-label': '没通过的步骤' }, c.stage ? LABELS.stage[c.stage] || c.stage : '—'),
-      h('td', { class: 'num', 'data-label': '延迟' }, millis(c.latency_ms)),
+      h('td', { 'data-label': '未通过步骤' }, c.stage ? LABELS.stage[c.stage] || c.stage : '—'),
+      h('td', { class: 'num', 'data-label': '延迟' }, latencyEl(c.latency_ms)),
       h('td', { 'data-label': '出口 IP' }, c.exit_ip ? h('code', {}, c.exit_ip) : '—'),
       h('td', { 'data-label': 'HTTPS' }, httpsLabel(c.https)),
       h('td', { class: c.detail ? 'wide' : null, 'data-label': '说明' }, c.detail || '—'),
       h('td', { 'data-label': '触发' }, LABELS.trigger[c.trigger] || c.trigger || '—'),
     ));
     fill(box,
-      h('div', { class: 'table-wrap' }, table('stack',
-        ['时间', '结果', '没通过的步骤', ['延迟', 'num'], '出口 IP', 'HTTPS', '说明', '触发'], rows)),
+      h('div', { class: 'table-card' }, h('div', { class: 'table-wrap' }, table('stack',
+        ['时间', '结果', '未通过步骤', ['延迟', 'num'], '出口 IP', 'HTTPS', '说明', '触发'], rows))),
       checks.length > limit
         ? h('div', {}, h('button', { class: 'btn', type: 'button', onclick: () => { limit = checks.length; draw(); } },
           `显示全部 ${checks.length} 条`))
@@ -1403,11 +1680,11 @@ function askBanReason(label) {
     const input = h('input', { id: 'ban-reason', type: 'text', maxlength: 200, placeholder: '例如：给目标网站返回过广告页' });
     const form = h('form', { class: 'dialog-form', method: 'dialog' },
       h('h2', { id: 'dialog-title' }, `拉黑 ${label}`),
-      h('p', { class: 'muted' }, '拉黑后不再检查，也不再给爬虫用。来源再次列出它也不会恢复，需要在这里手动解除。'),
-      h('label', { class: 'field', for: 'ban-reason' }, h('span', {}, '原因（选填）'), input),
+      h('p', { class: 'panel-sub' }, '拉黑后不再检查，也不再提供给爬虫使用。来源再次列出它也不会自动恢复，需要在此手动解除。'),
+      h('label', { class: 'field', for: 'ban-reason' }, h('span', {}, '拉黑原因（选填）'), input),
       h('div', { class: 'dialog-actions' },
         h('button', { class: 'btn', type: 'button', onclick: () => els.dialog.close('cancel') }, '取消'),
-        h('button', { class: 'btn danger-fill', type: 'submit', value: 'ok' }, '拉黑')),
+        h('button', { class: 'btn danger-fill', type: 'submit', value: 'ok' }, '确认拉黑')),
     );
     els.dialog.replaceChildren(form);
     els.dialog.returnValue = '';
@@ -1421,10 +1698,13 @@ function askBanReason(label) {
 
 /* ---------- 启动 ---------- */
 
-document.getElementById('refresh').addEventListener('click', () => route({ refresh: true }));
-document.getElementById('logout').addEventListener('click', () => {
+function doLogout() {
   sessionStorage.removeItem(TOKEN_KEY);
   renderLogin();
-});
+}
+
+document.getElementById('refresh').addEventListener('click', () => route({ refresh: true }));
+document.getElementById('logout').addEventListener('click', doLogout);
+document.getElementById('logout-side').addEventListener('click', doLogout);
 window.addEventListener('hashchange', () => route());
 route();
