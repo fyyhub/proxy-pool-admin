@@ -166,7 +166,14 @@ def session():
 
 @contextmanager
 def transaction(conn: sqlite3.Connection):
-    conn.execute("BEGIN IMMEDIATE")
+    for attempt in range(6):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            break
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == 5:
+                raise
+            time.sleep(0.05 * (attempt + 1))
     try:
         yield conn
         conn.execute("COMMIT")
