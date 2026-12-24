@@ -298,8 +298,10 @@ def import_proxies(body: ImportIn):
 @router.get("/sources")
 def list_sources():
     now = db.now()
+    file_path = str(collector.config_path())
     with db.session() as conn:
-        rows = conn.execute("SELECT * FROM sources ORDER BY in_config DESC, enabled DESC, name").fetchall()
+        # 切换启用状态时保留原行位置，避免下一条来源跳到刚点击的按钮下方。
+        rows = conn.execute("SELECT * FROM sources ORDER BY in_config DESC, name").fetchall()
         last_runs = {row["source"]: row for row in conn.execute(
             """
             SELECT r.* FROM source_runs r
@@ -316,7 +318,7 @@ def list_sources():
         run = last_runs.get(row["name"])
         sources.append({
             "name": row["name"],
-            "file_path": str(collector.SOURCES_FILE),
+            "file_path": file_path,
             "enabled": bool(row["enabled"]),
             "in_config": bool(row["in_config"]),
             "health": row["health"],
@@ -381,12 +383,13 @@ def run_now(name: str):
 
 
 def _set_enabled(name: str, enabled: bool) -> dict:
-    with db.session() as conn:
+    with db.session() as conn, db.transaction(conn):
         source = _get_source(conn, name)
         if enabled and not source["in_config"]:
             raise HTTPException(409, "sources.yaml 里已经没有这个来源")
         conn.execute("UPDATE sources SET enabled = ? WHERE name = ?", (int(enabled), name))
-    return {"message": "已启用" if enabled else "已停用，正在进行的运行不受影响"}
+    message = f"{name} 已启用" if enabled else f"{name} 已停用，正在进行的运行不受影响"
+    return {"message": message, "enabled": enabled}
 
 
 @router.post("/sources/{name}/enable")

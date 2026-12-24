@@ -34,6 +34,7 @@ const SORTS = [
 ];
 const PAGE_SIZE = 50;
 const ROW_BATCH = 200;
+const sourceChanges = typeof BroadcastChannel === 'function' ? new BroadcastChannel('pool-sources') : null;
 
 const els = {
   shell: document.getElementById('shell'),
@@ -329,9 +330,10 @@ const ROUTES = [
   [/^\/proxies$/, 'proxies', renderProxies],
 ];
 
-function clearTimers() {
+function clearView() {
   for (const id of state.timers) clearInterval(id);
   state.timers.clear();
+  if (sourceChanges) sourceChanges.onmessage = null;
 }
 
 function every(ms, fn) {
@@ -345,7 +347,7 @@ function every(ms, fn) {
 
 async function route({ refresh = false } = {}) {
   const [path, query = ''] = (location.hash.slice(1) || '/overview').split('?');
-  clearTimers();
+  clearView();
   const seq = ++state.seq;
   const ctx = { current: () => seq === state.seq, query: new URLSearchParams(query) };
 
@@ -356,6 +358,11 @@ async function route({ refresh = false } = {}) {
     return;
   }
   const [found, name, render] = match;
+  if (sourceChanges && (path === '/sources' || path === '/scripts')) {
+    sourceChanges.onmessage = ({ data }) => {
+      if (path === '/sources' || data === 'config') route({ refresh: true });
+    };
+  }
   els.shell.classList.remove('is-login');
   els.nav.hidden = false;
   els.sidebarFoot.hidden = false;
@@ -393,7 +400,7 @@ async function route({ refresh = false } = {}) {
 }
 
 function renderLogin(message) {
-  clearTimers();
+  clearView();
   state.seq += 1;
   els.shell.classList.add('is-login');
   els.nav.hidden = true;
@@ -747,6 +754,7 @@ async function renderSources(ctx) {
       reload.disabled = true;
       try {
         const result = await api('sources/reload', { method: 'POST' });
+        sourceChanges?.postMessage('config');
         const parts = [];
         if (result.added.length) parts.push(`新增 ${result.added.join('、')}`);
         if (result.removed.length) parts.push(`移除 ${result.removed.join('、')}`);
@@ -760,10 +768,47 @@ async function renderSources(ctx) {
   }, '重新加载 sources.yaml');
 
   const collector = data.collector;
-  const activeCount = data.sources.filter((s) => s.enabled && s.in_config).length;
-  const okCount = data.sources.filter((s) => s.enabled && s.in_config && s.health === 'ok').length;
-  const issueCount = data.sources.filter((s) => s.enabled && s.in_config && (s.health === 'anomaly' || s.health === 'failed')).length;
-  const offCount = data.sources.filter((s) => !s.enabled || !s.in_config).length;
+  const metrics = h('div', { class: 'summary-metrics', 'aria-live': 'polite' });
+  function updateMetrics() {
+    const active = data.sources.filter((s) => s.enabled && s.in_config);
+    const okCount = active.filter((s) => s.health === 'ok').length;
+    const issueCount = active.filter((s) => s.health === 'anomaly' || s.health === 'failed').length;
+    fill(metrics,
+      h('span', {}, '已启用 ', h('b', {}, fmt(active.length))),
+      h('span', {}, '正常 ', h('b', { class: 'ok-text' }, fmt(okCount))),
+      h('span', {}, '异常/失败 ', h('b', { class: issueCount ? 'bad-text' : null }, fmt(issueCount))),
+      h('span', {}, '已停用 ', h('b', {}, fmt(data.sources.length - active.length))),
+    );
+  }
+  updateMetrics();
+
+  async function toggleSource(src, button) {
+    const enabled = !src.enabled;
+    const focused = document.activeElement === button;
+    button.disabled = true;
+    button.textContent = enabled ? '启用中…' : '停用中…';
+    try {
+      const result = await api(`sources/${encodeURIComponent(src.name)}/${enabled ? 'enable' : 'disable'}`, { method: 'POST' });
+      notify(result.message);
+      sourceChanges?.postMessage('status');
+      if (!ctx.current()) {
+        // 请求期间如有其他刷新，重新获取已提交的状态，避免旧快照覆盖本次操作。
+        if (location.hash === '#/sources') await route({ refresh: true });
+        return;
+      }
+      src.enabled = result.enabled ?? enabled;
+      const row = stackRoles(sourceRow(src, toggleSource));
+      button.closest('tr').replaceWith(row);
+      if (focused && document.activeElement === document.body) {
+        row.querySelector('[data-source-toggle]').focus({ preventScroll: true });
+      }
+      updateMetrics();
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = enabled ? '启用' : '停用';
+      failAction(error);
+    }
+  }
 
   els.view.replaceChildren(
     pageHead(
@@ -779,18 +824,13 @@ async function renderSources(ctx) {
           ? '采集流程在线（每 5 秒调度到期来源）'
           : '采集流程离线（“立即运行”将在启动后执行）'),
       ),
-      h('div', { class: 'summary-metrics' },
-        h('span', {}, '已启用 ', h('b', {}, fmt(activeCount))),
-        h('span', {}, '正常 ', h('b', { class: 'ok-text' }, fmt(okCount))),
-        h('span', {}, '异常/失败 ', h('b', { class: issueCount ? 'bad-text' : null }, fmt(issueCount))),
-        h('span', {}, '已停用 ', h('b', {}, fmt(offCount))),
-      ),
+      metrics,
     ),
     h('div', { class: 'table-card' },
       h('div', { class: 'table-wrap' }, table('stack',
         ['来源', '状态', '最近一次', ['有效 / 被拒 / 新增', 'num'], ['最近出现中可用', 'num'], ['独有可用', 'num'], '频率',
           h('span', { class: 'sr-only' }, '操作')],
-        data.sources.flatMap(sourceRows),
+        data.sources.flatMap((src) => sourceRows(src, toggleSource)),
       )),
     ),
   );
@@ -841,7 +881,7 @@ async function renderNewScript(ctx) {
   document.title = '新建脚本 · 代理池管理';
   fill(els.view,
     h('a', { class: 'back', href: '#/scripts' }, '← 返回脚本列表'),
-    pageHead('新建脚本', '创建时自动将来源写入 sources.yaml。来源名取自文件名，重名时自动加序号。'),
+    pageHead('新建脚本', '选择文件后点击“创建脚本”，系统会将来源写入 sources.yaml。来源名取自文件名，重名时自动加序号。'),
     scriptForm(ctx, null, original),
   );
 }
@@ -864,8 +904,9 @@ async function renderScript(ctx, kind, name) {
             h('a', { class: 'btn sm', href: `#/dryrun?source=${encodeURIComponent(source)}` }, `试运行 ${source}`)))
           : '未引用', 'wide'),
       ),
-      script.sources.length ? null : h('p', { class: 'panel-sub' }, '可在来源配置中填写 ',
-        h('code', { class: 'code-pill' }, `run: [python, ${script.path}]`)),
+      script.sources.length ? null : builtin
+        ? h('p', { class: 'panel-sub' }, '可在来源配置中填写 ', h('code', { class: 'code-pill' }, `run: [python, ${script.path}]`))
+        : h('p', { class: 'panel-sub' }, '该脚本尚未配置来源。保存时会自动写入 sources.yaml，默认不启用定时采集。'),
       h('div', { class: 'form-actions' }, h('a', { href: '#/sources' }, '管理来源'), h('a', { href: '#/files' }, '编辑来源配置')),
     ),
     builtin
@@ -888,7 +929,8 @@ function scriptForm(ctx, script, original) {
   });
   const enable = h('input', { type: 'checkbox', id: 'script-enable' });
   const error = h('p', { class: 'form-error', role: 'alert' });
-  const save = h('button', { class: 'btn primary', type: 'submit' }, script ? '保存脚本' : '创建脚本');
+  const save = h('button', { class: 'btn primary', type: 'submit' },
+    script ? (script.sources.length ? '保存脚本' : '保存脚本并添加来源') : '创建脚本');
   const upload = h('input', {
     id: 'script-upload', type: 'file', accept: '.py',
     onchange: async () => {
@@ -923,6 +965,7 @@ function scriptForm(ctx, script, original) {
       try {
         const query = new URLSearchParams({ revision, sources: script.sources.join(',') });
         const result = await api(`scripts/custom/${encodeURIComponent(script.name)}?${query}`, { method: 'DELETE' });
+        sourceChanges?.postMessage('config');
         if (!ctx.current()) return;
         if (result.removed?.includes(state.dryrun?.source)) state.dryrun = null;
         notify(result.message);
@@ -957,18 +1000,22 @@ function scriptForm(ctx, script, original) {
         const result = script
           ? await api(`scripts/custom/${encodeURIComponent(script.name)}`, { method: 'PUT', body: { text: editor.value, revision } })
           : await api('scripts', { method: 'POST', body: { name: filename, text: editor.value, enabled: enable.checked } });
+        if (!script || result.added) sourceChanges?.postMessage('config');
         if (!ctx.current()) return;
         notify(result.message);
         if (script) {
           revision = result.revision;
           if (script.sources.includes(state.dryrun?.source)) state.dryrun = null;
+          if (result.added) await route({ refresh: true });
         } else {
           location.hash = scriptHref({ kind: 'custom', name: result.name });
         }
       } catch (err) {
         if (!ctx.current()) return;
         if (err instanceof AuthError) failAction(err);
-        else error.textContent = err.message;
+        else if (!script && err.status === 409 && err.message === '已有同名自定义脚本') {
+          fill(error, '已有同名自定义脚本。', h('a', { href: scriptHref({ kind: 'custom', name: filename }) }, '前往编辑已有脚本'));
+        } else error.textContent = err.message;
       } finally {
         save.disabled = upload.disabled = false;
         if (remove) remove.disabled = false;
@@ -981,7 +1028,7 @@ function scriptForm(ctx, script, original) {
     h('label', { class: 'field', for: 'script-code' }, h('span', {}, '脚本内容（每行输出一条 JSON 代理记录）'), editor),
     script ? null : h('div', { class: 'form-actions' },
       h('label', { class: 'script-enable' }, enable, '创建后启用定时采集'),
-      h('span', { class: 'panel-sub' }, '每 30 分钟采集一次，超时 60 秒。也可以先试运行，再到「来源」启用。')),
+      h('span', { class: 'panel-sub' }, '未勾选也会添加来源。启用后每 30 分钟采集一次，超时 60 秒。')),
     error,
     h('div', { class: 'form-actions' }, save, remove),
   );
@@ -994,19 +1041,47 @@ async function renderFiles(ctx) {
   if (!ctx.current()) return;
   document.title = '文件与导入 · 代理池管理';
   const yaml = h('textarea', { id: 'sources-file', class: 'code-editor', rows: 20, wrap: 'off', spellcheck: 'false', value: file.text });
+  const filePath = h('code', { class: 'code-pill' }, file.path);
+  const configNotice = h('p', { class: 'form-error', role: 'alert' });
+  let savedText = yaml.value; // textarea 会将 CRLF 转为 LF。
+  let readSeq = 0;
   const save = h('button', { class: 'btn primary', type: 'button' }, '校验并保存来源配置');
   const importText = h('textarea', { id: 'proxy-import', class: 'code-editor', rows: 14, spellcheck: 'false', placeholder: '每行一个 host:port、http://host:port，或 JSON 对象' });
   const protocol = h('select', { id: 'import-protocol' }, ['http', 'https', 'socks4', 'socks5'].map((p) => h('option', { value: p }, p)));
   const importButton = h('button', { class: 'btn primary', type: 'button' }, '导入并等待验证');
 
+  async function refreshConfig() {
+    const seq = ++readSeq;
+    const latest = await api('sources/file');
+    if (!ctx.current() || seq !== readSeq) return;
+    if (yaml.value !== savedText) {
+      if (latest.revision !== file.revision) {
+        configNotice.textContent = '来源配置已更新。已保留本页未保存的修改，请先复制修改内容再刷新页面。';
+      }
+      return;
+    }
+    file = latest;
+    filePath.textContent = file.path;
+    yaml.value = file.text;
+    savedText = yaml.value;
+    configNotice.textContent = '';
+  }
+  if (sourceChanges) {
+    sourceChanges.onmessage = ({ data }) => {
+      if (data === 'config') refreshConfig().catch(failAction);
+    };
+  }
+
   save.addEventListener('click', async () => {
-    save.disabled = true;
+    save.disabled = yaml.readOnly = true;
+    const text = yaml.value;
     try {
-      const result = await api('sources/file', { method: 'PUT', body: { text: yaml.value, revision: file.revision } });
+      const result = await api('sources/file', { method: 'PUT', body: { text, revision: file.revision } });
+      sourceChanges?.postMessage('config');
       notify(result.message);
-      file = await api('sources/file');
-      yaml.value = file.text;
-    } catch (error) { failAction(error); } finally { save.disabled = false; }
+      savedText = text;
+      await refreshConfig();
+    } catch (error) { failAction(error); } finally { save.disabled = yaml.readOnly = false; }
   });
 
   importButton.addEventListener('click', async () => {
@@ -1029,8 +1104,9 @@ async function renderFiles(ctx) {
             h('h2', {}, 'sources.yaml'),
             h('p', { class: 'panel-sub' }, '保存前会自动校验 YAML 格式与脚本引用，校验通过后立即生效。'),
           ),
-          h('code', { class: 'code-pill' }, file.path),
+          filePath,
         ),
+        configNotice,
         yaml,
         h('div', { class: 'card-foot' },
           h('span', { class: 'panel-sub' }, '修改后可在试运行页验证新来源输出'),
@@ -1056,7 +1132,7 @@ async function renderFiles(ctx) {
 
 /* ---------- 来源记录 ---------- */
 
-function sourceRows(src) {
+function sourceRow(src, toggleSource) {
   const run = src.last_run;
   const open = state.expanded.has(src.name);
   const detailId = `runs-${src.name}`;
@@ -1068,9 +1144,9 @@ function sourceRows(src) {
     onclick: () => act(runButton, `sources/${name}/run`),
   }, '运行');
   const toggleButton = h('button', {
-    class: 'btn quiet sm', type: 'button',
+    class: 'btn quiet sm', type: 'button', 'data-source-toggle': true,
     'aria-label': `${src.enabled ? '停用' : '启用'} ${src.name}`,
-    onclick: () => act(toggleButton, `sources/${name}/${src.enabled ? 'disable' : 'enable'}`),
+    onclick: () => toggleSource(src, toggleButton),
   }, src.enabled ? '停用' : '启用');
   const historyButton = h('button', {
     class: `btn sm ${open ? 'primary' : 'quiet'}`, type: 'button', 'aria-expanded': String(open), 'aria-controls': detailId,
@@ -1088,7 +1164,7 @@ function sourceRows(src) {
       src.next_run_at <= nowS() ? '等待执行' : ['下次 ', timeEl(src.next_run_at)]);
   }
 
-  const main = h('tr', { class: src.enabled ? null : 'is-off' },
+  return h('tr', { class: src.enabled ? null : 'is-off' },
     h('th', { scope: 'row' },
       h('span', { class: 'source-name' }, src.name),
       h('span', { class: 'command' }, commandSummary(src.run))),
@@ -1118,10 +1194,14 @@ function sourceRows(src) {
       ),
     ),
   );
-  if (!open) return [main];
+}
+
+function sourceRows(src, toggleSource) {
+  const main = sourceRow(src, toggleSource);
+  if (!state.expanded.has(src.name)) return [main];
   const box = h('div', { class: 'source-detail' }, h('p', { class: 'muted' }, '正在加载运行记录…'));
   loadSourceDetail(src, box);
-  return [main, h('tr', { class: 'detail', id: detailId }, h('td', { colspan: 8 }, box))];
+  return [main, h('tr', { class: 'detail', id: `runs-${src.name}` }, h('td', { colspan: 8 }, box))];
 }
 
 async function loadSourceDetail(src, box) {
@@ -1299,6 +1379,7 @@ function showDryResult(box, report, sources) {
         enable.disabled = true;
         try {
           const result = await api(`sources/${encodeURIComponent(source.name)}/enable`, { method: 'POST' });
+          sourceChanges?.postMessage('status');
           source.enabled = true;
           notify(result.message);
           enable.replaceWith(chip('已启用', 'ok'));

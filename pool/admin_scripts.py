@@ -237,13 +237,12 @@ def read_script(kind: ScriptKind, name: str):
         return {**_metadata(kind, path, path.stat(), _source_references()), "text": text, "revision": _revision(data)}
 
 
-@router.post("", status_code=201)
-def create_script(body: ScriptCreate):
-    path = _path("custom", body.name)
-    data = _script_bytes(body.text, body.name)
+def _save_custom_script(path: Path, data: bytes, *, revision: str | None = None, enabled: bool = False) -> dict:
+    """新建和保存旧脚本共用同一事务。只给没有配置的脚本补来源。"""
     with configuration_change() as (conn, undo):
-        if os.path.lexists(path):
+        if revision is None and os.path.lexists(path):
             raise HTTPException(409, "已有同名自定义脚本")
+        previous = _check_revision(path, revision) if revision is not None else None
         config = collector.config_path()
         if config.exists() or conn.execute("SELECT 1 FROM sources WHERE in_config = 1 LIMIT 1").fetchone():
             text = collector.read_config(config)
@@ -259,29 +258,41 @@ def create_script(body: ScriptCreate):
                 "run": ["python", (DIRECTORIES["custom"] / path.name).as_posix()],
                 "every": "30m",
                 "timeout": "60s",
-                "enabled": body.enabled,
+                "enabled": enabled,
             })
             if len(text) > MAX_CONFIG_CHARS:
                 raise collector.ConfigError("添加后 sources.yaml 超过 128,000 字符")
             entries = collector.parse_config(text)
-            names = [new_name]
+            names = sorted(_references(entries).get(path, ()))
+            if names != [new_name]:
+                raise collector.ConfigError("无法在 sources.yaml 中确认新增的脚本来源")
         _save(path, data)
-        undo.callback(path.unlink, missing_ok=True)
-        save_sources(conn, undo, text, entries)
+        if previous is None:
+            undo.callback(path.unlink, missing_ok=True)
+        else:
+            undo.callback(_save, path, previous)
+        if previous is None or new_name:
+            save_sources(conn, undo, text, entries)
         if new_name:
             # 删除后同名重建时，旧记录的启用状态和调度时间不适用于新脚本。
-            conn.execute("UPDATE sources SET enabled = ?, next_run_at = 0 WHERE name = ?", (body.enabled, new_name))
-    return {"name": body.name, "sources": names, "message": f"脚本已创建，已关联来源 {'、'.join(names)}"}
+            conn.execute("UPDATE sources SET enabled = ?, next_run_at = 0 WHERE name = ?", (enabled, new_name))
+    message = "脚本已创建" if previous is None else "脚本已保存"
+    if new_name:
+        status = "已启用" if enabled else "未启用"
+        message += f"，来源 {new_name} 已写入 sources.yaml（{status}）"
+    return {"name": path.name, "revision": _revision(data), "sources": names, "added": new_name, "message": message}
+
+
+@router.post("", status_code=201)
+def create_script(body: ScriptCreate):
+    path = _path("custom", body.name)
+    return _save_custom_script(path, _script_bytes(body.text, body.name), enabled=body.enabled)
 
 
 @router.put("/custom/{name}")
 def update_script(name: str, body: ScriptUpdate):
     path = _path("custom", name)
-    data = _script_bytes(body.text, name)
-    with configuration_lock:
-        _check_revision(path, body.revision)
-        _save(path, data)
-    return {"revision": _revision(data), "message": "脚本已保存"}
+    return _save_custom_script(path, _script_bytes(body.text, name), revision=body.revision)
 
 
 @router.delete("/custom/{name}")

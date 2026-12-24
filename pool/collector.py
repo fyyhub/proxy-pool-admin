@@ -14,7 +14,8 @@ from . import db
 from .ingest import parse_line
 from .runner import RunResult, run_source
 
-SOURCES_FILE = Path(os.environ.get("POOL_SOURCES", db.ROOT / "sources.yaml"))
+# 和容器部署一致，管理端只写本地配置，仓库中的来源列表用于首次加载。
+SOURCES_FILE = Path(os.environ.get("POOL_SOURCES", db.ROOT / "data" / "sources.yaml"))
 
 POLL_SECONDS = 5
 MAX_PARALLEL = 3
@@ -37,11 +38,16 @@ def _seconds(value, field: str, name: str) -> int:
 
 
 def config_path() -> Path:
+    if SOURCES_FILE.exists():
+        return SOURCES_FILE
     fallback = os.environ.get("POOL_SOURCES_DEFAULT")
-    path = Path(fallback) if fallback and not SOURCES_FILE.exists() else SOURCES_FILE
-    if not path.exists() and fallback:
+    if fallback:
+        if Path(fallback).exists():
+            return Path(fallback)
         return Path(os.environ.get("POOL_SOURCES_FALLBACK", db.ROOT / "sources.yaml"))
-    return path
+    if "POOL_SOURCES" in os.environ:
+        return SOURCES_FILE
+    return db.ROOT / "sources.yaml"
 
 
 def read_config(path: Path | None = None) -> str:
