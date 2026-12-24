@@ -95,13 +95,16 @@ def _parse_authority(value: str) -> tuple[str, int]:
     return host, port
 
 
-def _candidates(exclude: set[int], limit: int) -> list:
+def _candidates(exclude: set[int], limit: int, require_https: bool = False) -> list:
+    # CONNECT 隧道要求上游支持 CONNECT（https=1）；明文 HTTP 转发可用仅 HTTP 节点（https=0）。
+    clause = "AND https = 1" if require_https else ""
     with db.session() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT id, protocol, host, port, username, password FROM proxies
             WHERE status = 'active' AND next_check_at IS NOT NULL
               AND protocol IN ('http', 'https', 'socks4', 'socks5')
+              {clause}
             ORDER BY RANDOM() LIMIT ?
             """,
             (limit + len(exclude) + 1,),
@@ -117,7 +120,7 @@ def _report_failure(proxy_id: int, detail: str) -> None:
             """
             UPDATE proxies SET fail_streak = fail_streak + 1,
                 status = CASE WHEN fail_streak + 1 >= 2 THEN 'cooling' ELSE 'suspect' END,
-                cool_level = MIN(6, MAX(cool_level, fail_streak)),
+                cool_level = MIN(8, MAX(cool_level, fail_streak)),
                 next_check_at = ?, last_check_at = ?
             WHERE id = ? AND status = 'active'
             """,
@@ -261,12 +264,12 @@ async def _close(writer) -> None:
         await writer.wait_closed()
 
 
-async def _open_with_retry(host: str, port: int):
+async def _open_with_retry(host: str, port: int, require_https: bool = False):
     """依次尝试最多 TRIES 个可用代理，失败就换下一个。"""
     tried: set[int] = set()
     last_error: Exception | None = None
     for _ in range(TRIES):
-        rows = await asyncio.to_thread(_candidates, tried, 1)
+        rows = await asyncio.to_thread(_candidates, tried, 1, require_https)
         if not rows:
             break
         proxy = rows[0]
@@ -365,7 +368,7 @@ def _record_failure(exc: Exception) -> None:
 
 async def _serve_connect(reader, writer, host: str, port: int) -> None:
     try:
-        up_reader, up_writer, _proxy = await _open_with_retry(host, port)
+        up_reader, up_writer, _proxy = await _open_with_retry(host, port, require_https=True)
     except Exception as exc:
         _record_failure(exc)
         await _send_error(writer, 502, "没有可用上游代理")
