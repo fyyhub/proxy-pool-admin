@@ -2,9 +2,7 @@ import asyncio
 import hmac
 import json
 import os
-import tempfile
 from collections import Counter
-from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
@@ -84,7 +82,8 @@ class ImportIn(Body):
 
 
 class SourceFileIn(Body):
-    text: str = Field(min_length=1, max_length=128_000)
+    text: str = Field(min_length=1, max_length=admin_scripts.MAX_CONFIG_CHARS)
+    revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 def _labelled(counts: Counter | dict, labels: dict) -> list[dict]:
@@ -245,37 +244,27 @@ def _run_out(run, with_log: bool = False) -> dict:
 
 @router.get("/sources/file")
 def read_sources_file():
-    try:
+    with admin_scripts.configuration_lock:
         path = collector.config_path()
-        return {"path": str(path), "text": path.read_text("utf-8")}
-    except FileNotFoundError:
-        raise HTTPException(404, "sources.yaml 不存在") from None
+        if not path.exists():
+            raise HTTPException(404, "sources.yaml 不存在")
+        try:
+            text = collector.read_config(path)
+        except ConfigError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"path": str(path), "text": text, "revision": admin_scripts.config_revision(text)}
 
 
 @router.put("/sources/file")
 def write_sources_file(body: SourceFileIn):
-    # 只允许修改项目自己的来源配置；先校验，再原子替换，避免半截 YAML。
-    candidate = None
-    try:
-        path = collector.SOURCES_FILE
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".yaml", dir=path.parent, delete=False) as tmp:
-            candidate = Path(tmp.name)
-            tmp.write(body.text)
-        entries = collector.load_config(candidate)
+    with admin_scripts.configuration_change() as (conn, undo):
+        if body.revision and body.revision != admin_scripts.config_revision(collector.read_config()):
+            raise HTTPException(409, "来源配置已更新，请刷新页面后再编辑")
+        entries = collector.parse_config(body.text)
         if not entries:
             raise ConfigError("sources.yaml 至少要有一个来源")
-        with admin_scripts.configuration_lock:
-            admin_scripts.validate_references(entries)
-            os.replace(candidate, path)
-            candidate = None
-            result = reload_sources()
-        return {"message": "sources.yaml 已保存并重新加载", **result}
-    except ConfigError as exc:
-        raise HTTPException(400, str(exc)) from None
-    finally:
-        if candidate is not None:
-            candidate.unlink(missing_ok=True)
+        result = admin_scripts.save_sources(conn, undo, body.text, entries)
+    return {"message": "sources.yaml 已保存并重新加载", **result}
 
 
 @router.post("/proxies/import")
@@ -433,10 +422,11 @@ def accept_baseline(name: str):
 
 
 def _dryrun_source(name: str):
-    with db.session() as conn:
+    with admin_scripts.configuration_lock, db.session() as conn:
         source = _get_source(conn, name)
-    if not source["in_config"]:
-        raise HTTPException(409, "sources.yaml 里已经没有这个来源")
+        if not source["in_config"]:
+            raise HTTPException(409, "sources.yaml 里已经没有这个来源")
+        admin_scripts.dryrun_paths.update(admin_scripts.script_paths(source))
     return source
 
 
@@ -512,8 +502,11 @@ async def dryrun(body: DryRunIn):
     if dryrun_lock.locked():
         raise HTTPException(409, "已经有一个试运行在进行，等它结束")
     async with dryrun_lock:
-        source = await asyncio.to_thread(_dryrun_source, body.source)
-        result = await run_source(json.loads(source["run"]), source["timeout_s"], json.loads(source["env"]))
+        try:
+            source = await asyncio.to_thread(_dryrun_source, body.source)
+            result = await run_source(json.loads(source["run"]), source["timeout_s"], json.loads(source["env"]))
+        finally:
+            admin_scripts.dryrun_paths.clear()
         return await asyncio.to_thread(_dryrun_report, source, result)
 
 

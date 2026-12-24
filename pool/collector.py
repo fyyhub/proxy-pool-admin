@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 import yaml
@@ -43,16 +44,27 @@ def config_path() -> Path:
     return path
 
 
-def load_config(path: Path | None = None) -> list[dict]:
+def read_config(path: Path | None = None) -> str:
     path = config_path() if path is None else path
     try:
-        data = yaml.safe_load(path.read_text("utf-8")) or []
+        return path.read_bytes().decode("utf-8")
     except FileNotFoundError:
         raise ConfigError(f"找不到 {path}") from None
     except UnicodeDecodeError:
         raise ConfigError("sources.yaml 须使用 UTF-8 编码") from None
+
+
+def load_config(path: Path | None = None) -> list[dict]:
+    return parse_config(read_config(path))
+
+
+def parse_config(text: str) -> list[dict]:
+    try:
+        data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise ConfigError(f"sources.yaml 不是合法的 YAML：{exc}") from None
+    if data is None:
+        return []
     if not isinstance(data, list):
         raise ConfigError("sources.yaml 的顶层应该是列表")
 
@@ -90,10 +102,10 @@ def load_config(path: Path | None = None) -> list[dict]:
 
 def sync_sources(conn: sqlite3.Connection, entries: list[dict]) -> dict:
     """enabled 只在第一次登记时生效，之后以管理端的开关为准。"""
-    existing = {row["name"] for row in conn.execute("SELECT name FROM sources")}
-    names = {entry["name"] for entry in entries}
-    removed = sorted(existing - names)
-    with db.transaction(conn):
+    with nullcontext() if conn.in_transaction else db.transaction(conn):
+        existing = {row["name"] for row in conn.execute("SELECT name FROM sources WHERE in_config = 1")}
+        names = {entry["name"] for entry in entries}
+        removed = sorted(existing - names)
         for entry in entries:
             conn.execute(
                 """
@@ -214,14 +226,19 @@ def _store(source: sqlite3.Row, run_id: int, result: RunResult) -> None:
 
 
 async def collect(name: str) -> None:
-    with db.session() as conn:
-        source = conn.execute("SELECT * FROM sources WHERE name = ?", (name,)).fetchone()
+    with db.session() as conn, db.transaction(conn):
+        # 等待并发名额期间，脚本可能已被删除或停用。
+        source = conn.execute(
+            "SELECT * FROM sources WHERE name = ? AND in_config = 1 AND enabled = 1 AND running_since IS NULL",
+            (name,),
+        ).fetchone()
+        if source is None:
+            return
         started = db.now()
-        with db.transaction(conn):
-            conn.execute("UPDATE sources SET running_since = ? WHERE name = ?", (started, name))
-            run_id = conn.execute(
-                "INSERT INTO source_runs (source, started_at) VALUES (?, ?)", (name, started)
-            ).lastrowid
+        conn.execute("UPDATE sources SET running_since = ? WHERE name = ?", (started, name))
+        run_id = conn.execute(
+            "INSERT INTO source_runs (source, started_at) VALUES (?, ?)", (name, started)
+        ).lastrowid
     try:
         result = await run_source(json.loads(source["run"]), source["timeout_s"], json.loads(source["env"]))
         await asyncio.to_thread(_store, source, run_id, result)

@@ -405,6 +405,8 @@ textarea { width: 100%; resize: vertical; line-height: 1.55; }
 .form-error:empty { display: none; }
 
 .script-fields .field, .script-fields input { min-width: 0; max-width: 100%; }
+.script-enable { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.script-enable input { min-height: 0; width: 18px; height: 18px; padding: 0; margin: 0; accent-color: var(--accent); }
 .script-code, .code-editor {
   width: 100%;
   resize: vertical;

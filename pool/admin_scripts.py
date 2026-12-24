@@ -3,10 +3,12 @@ import io
 import json
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 import tokenize
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Literal
@@ -14,15 +16,17 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import collector, db
+from . import collector, db, source_yaml
 
 router = APIRouter(prefix="/scripts")
 configuration_lock = Lock()
+dryrun_paths: set[Path] = set()
 ScriptKind = Literal["builtin", "custom"]
 DIRECTORIES: dict[ScriptKind, Path] = {"builtin": Path("sources"), "custom": Path("data/scripts")}
 FILENAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\.py")
 WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\.py")
 MAX_BYTES = 128 * 1024
+MAX_CONFIG_CHARS = 128_000
 
 
 class ScriptContent(BaseModel):
@@ -32,6 +36,7 @@ class ScriptContent(BaseModel):
 
 class ScriptCreate(ScriptContent):
     name: str = Field(max_length=66)
+    enabled: bool = False
 
 
 class ScriptUpdate(ScriptContent):
@@ -86,13 +91,19 @@ def _metadata(kind: ScriptKind, path: Path, info: os.stat_result, references: di
     }
 
 
+def script_paths(entry) -> set[Path]:
+    return {
+        Path(os.path.abspath(db.ROOT / arg))
+        for arg in json.loads(entry["run"])
+        if arg.lower().endswith(".py") and "\0" not in arg
+    }
+
+
 def _references(entries) -> dict[Path, set[str]]:
     references = defaultdict(set)
     for entry in entries:
-        for arg in json.loads(entry["run"]):
-            if arg.lower().endswith(".py") and "\0" not in arg:
-                path = Path(os.path.abspath(db.ROOT / arg))
-                references[path].add(entry["name"])
+        for path in script_paths(entry):
+            references[path].add(entry["name"])
     return references
 
 
@@ -103,12 +114,10 @@ def validate_references(entries: list[dict]) -> None:
             raise collector.ConfigError(f"{'、'.join(sorted(names))} 引用的自定义脚本 {path.name} 不存在")
 
 
-def _source_references(*, require_config: bool = False) -> dict[Path, set[str]]:
+def _source_references() -> dict[Path, set[str]]:
     try:
         entries = collector.load_config()
-    except collector.ConfigError as exc:
-        if require_config:
-            raise HTTPException(409, f"请先修正来源配置。{exc}") from None
+    except collector.ConfigError:
         entries = []
     with db.session() as conn:
         entries.extend(conn.execute("SELECT name, run FROM sources WHERE in_config = 1 OR running_since IS NOT NULL"))
@@ -154,9 +163,54 @@ def _revision(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _check_revision(path: Path, revision: str) -> None:
-    if _revision(_read_script(path)) != revision:
+def _check_revision(path: Path, revision: str) -> bytes:
+    data = _read_script(path)
+    if _revision(data) != revision:
         raise HTTPException(409, "脚本已被修改，请刷新页面查看最新版本")
+    return data
+
+
+@contextmanager
+def configuration_change():
+    # 采集任务也在写事务内领取，必须等脚本、YAML 和来源表全部更新后才能启动。
+    try:
+        with configuration_lock, ExitStack() as undo, db.session() as conn:
+            with db.transaction(conn):
+                yield conn, undo
+            undo.pop_all()
+    except collector.ConfigError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(500, f"更新来源失败：{exc}") from None
+
+
+def config_revision(text: str) -> str:
+    return _revision(text.encode("utf-8"))
+
+
+def save_sources(conn, undo: ExitStack, text: str, entries: list[dict]) -> dict:
+    validate_references(entries)
+    path = collector.SOURCES_FILE
+    original = path.read_bytes() if path.exists() else None
+    data = text.encode("utf-8")
+    if original != data:
+        _save(path, data)
+        if original is None:
+            undo.callback(path.unlink, missing_ok=True)
+        else:
+            undo.callback(_save, path, original)
+    return collector.sync_sources(conn, entries)
+
+
+def _source_name(stem: str, entries: list[dict]) -> str:
+    taken = {entry["name"] for entry in entries}
+    name = stem
+    number = 2
+    while name in taken:
+        suffix = f"-{number}"
+        name = stem[:64 - len(suffix)] + suffix
+        number += 1
+    return name
 
 
 @router.get("")
@@ -187,11 +241,37 @@ def read_script(kind: ScriptKind, name: str):
 def create_script(body: ScriptCreate):
     path = _path("custom", body.name)
     data = _script_bytes(body.text, body.name)
-    with configuration_lock:
+    with configuration_change() as (conn, undo):
         if os.path.lexists(path):
             raise HTTPException(409, "已有同名自定义脚本")
+        config = collector.config_path()
+        if config.exists() or conn.execute("SELECT 1 FROM sources WHERE in_config = 1 LIMIT 1").fetchone():
+            text = collector.read_config(config)
+        else:
+            text = ""
+        entries = collector.parse_config(text)
+        names = sorted(_references(entries).get(path, ()))
+        new_name = None
+        if not names:
+            new_name = _source_name(path.stem, entries)
+            text = source_yaml.append_source(text, {
+                "name": new_name,
+                "run": ["python", (DIRECTORIES["custom"] / path.name).as_posix()],
+                "every": "30m",
+                "timeout": "60s",
+                "enabled": body.enabled,
+            })
+            if len(text) > MAX_CONFIG_CHARS:
+                raise collector.ConfigError("添加后 sources.yaml 超过 128,000 字符")
+            entries = collector.parse_config(text)
+            names = [new_name]
         _save(path, data)
-    return {"name": body.name, "message": "脚本已创建"}
+        undo.callback(path.unlink, missing_ok=True)
+        save_sources(conn, undo, text, entries)
+        if new_name:
+            # 删除后同名重建时，旧记录的启用状态和调度时间不适用于新脚本。
+            conn.execute("UPDATE sources SET enabled = ?, next_run_at = 0 WHERE name = ?", (body.enabled, new_name))
+    return {"name": body.name, "sources": names, "message": f"脚本已创建，已关联来源 {'、'.join(names)}"}
 
 
 @router.put("/custom/{name}")
@@ -205,12 +285,27 @@ def update_script(name: str, body: ScriptUpdate):
 
 
 @router.delete("/custom/{name}")
-def delete_script(name: str, revision: str = Query(pattern=r"^[a-f0-9]{64}$")):
-    with configuration_lock:
+def delete_script(name: str, revision: str = Query(pattern=r"^[a-f0-9]{64}$"), sources: str | None = None):
+    with configuration_change() as (conn, undo):
         path = _path("custom", name)
-        _check_revision(path, revision)
-        references = _source_references(require_config=True).get(path, ())
-        if references:
-            raise HTTPException(409, f"请先移除来源配置中的脚本引用。引用来源：{'、'.join(sorted(references))}")
+        data = _check_revision(path, revision)
+        running = conn.execute("SELECT name, run FROM sources WHERE running_since IS NOT NULL")
+        if path in dryrun_paths or path in _references(running):
+            raise HTTPException(409, "脚本正在运行，请等运行结束后再删除")
+        text = collector.read_config()
+        entries = collector.parse_config(text)
+        names = _references(entries).get(path, set())
+        if sources is not None and names.difference(sources.split(",")):
+            raise HTTPException(409, "引用脚本的来源已有变化，请刷新后再确认删除")
+        if names:
+            text = source_yaml.remove_sources(text, entries, names)
+            remaining = collector.parse_config(text)
+            if remaining != [entry for entry in entries if entry["name"] not in names]:
+                raise collector.ConfigError("移除脚本会影响其他来源，请检查 sources.yaml")
+            save_sources(conn, undo, text, remaining)
+        else:
+            collector.sync_sources(conn, entries)
         path.unlink()
-    return {"message": "脚本已删除"}
+        undo.callback(_save, path, data)
+    message = f"脚本已删除，已移除 {len(names)} 个来源" if names else "脚本已删除"
+    return {"message": message, "removed": sorted(names)}

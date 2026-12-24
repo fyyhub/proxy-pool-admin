@@ -841,7 +841,7 @@ async function renderNewScript(ctx) {
   document.title = '新建脚本 · 代理池管理';
   fill(els.view,
     h('a', { class: 'back', href: '#/scripts' }, '← 返回脚本列表'),
-    pageHead('新建脚本', '可直接编写脚本，也可选取 UTF-8 编码的 .py 文件。采集脚本通过标准输出逐行返回代理地址或 JSON。'),
+    pageHead('新建脚本', '创建时自动将来源写入 sources.yaml。来源名取自文件名，重名时自动加序号。'),
     scriptForm(ctx, null, original),
   );
 }
@@ -860,11 +860,13 @@ async function renderScript(ctx, kind, name) {
         fact('类型', chip(builtin ? '内置脚本' : '自定义脚本', builtin ? 'soft' : 's-new')),
         fact('路径', h('code', { class: 'code-pill' }, script.path)),
         fact('引用来源', script.sources.length
-          ? h('span', { class: 'chips' }, script.sources.map((src) => chip(src, 'soft')))
+          ? h('span', { class: 'chips' }, script.sources.map((source) =>
+            h('a', { class: 'btn sm', href: `#/dryrun?source=${encodeURIComponent(source)}` }, `试运行 ${source}`)))
           : '未引用', 'wide'),
       ),
-      h('p', { class: 'panel-sub' }, '在 ', h('a', { href: '#/files' }, '文件与导入'), ' 的对应来源中填写 ',
-        h('code', { class: 'code-pill' }, `run: [python, ${script.path}]`), '，保存后即可在 ', h('a', { href: '#/dryrun' }, '试运行'), ' 中验证输出。'),
+      script.sources.length ? null : h('p', { class: 'panel-sub' }, '可在来源配置中填写 ',
+        h('code', { class: 'code-pill' }, `run: [python, ${script.path}]`)),
+      h('div', { class: 'form-actions' }, h('a', { href: '#/sources' }, '管理来源'), h('a', { href: '#/files' }, '编辑来源配置')),
     ),
     builtin
       ? h('section', { class: 'card' },
@@ -884,6 +886,7 @@ function scriptForm(ctx, script, original) {
     id: 'script-code', class: 'script-code', rows: 20, wrap: 'off',
     spellcheck: 'false', autocapitalize: 'off', value: script?.text ?? original?.text ?? '',
   });
+  const enable = h('input', { type: 'checkbox', id: 'script-enable' });
   const error = h('p', { class: 'form-error', role: 'alert' });
   const save = h('button', { class: 'btn primary', type: 'submit' }, script ? '保存脚本' : '创建脚本');
   const upload = h('input', {
@@ -911,14 +914,17 @@ function scriptForm(ctx, script, original) {
     },
   });
   const remove = script ? h('button', {
-    class: 'btn danger', type: 'button', disabled: script.sources.length > 0,
+    class: 'btn danger', type: 'button',
     onclick: async () => {
-      if (!window.confirm(`删除脚本 ${script.name}？`)) return;
+      const affected = script.sources.length ? `\n将同时从 sources.yaml 移除以下来源\n${script.sources.join('、')}` : '';
+      if (!window.confirm(`删除脚本 ${script.name}？${affected}`)) return;
       error.textContent = '';
       save.disabled = remove.disabled = true;
       try {
-        const result = await api(`scripts/custom/${encodeURIComponent(script.name)}?revision=${revision}`, { method: 'DELETE' });
+        const query = new URLSearchParams({ revision, sources: script.sources.join(',') });
+        const result = await api(`scripts/custom/${encodeURIComponent(script.name)}?${query}`, { method: 'DELETE' });
         if (!ctx.current()) return;
+        if (result.removed?.includes(state.dryrun?.source)) state.dryrun = null;
         notify(result.message);
         location.hash = '#/scripts';
       } catch (err) {
@@ -950,35 +956,41 @@ function scriptForm(ctx, script, original) {
       try {
         const result = script
           ? await api(`scripts/custom/${encodeURIComponent(script.name)}`, { method: 'PUT', body: { text: editor.value, revision } })
-          : await api('scripts', { method: 'POST', body: { name: filename, text: editor.value } });
+          : await api('scripts', { method: 'POST', body: { name: filename, text: editor.value, enabled: enable.checked } });
         if (!ctx.current()) return;
         notify(result.message);
-        if (script) revision = result.revision;
-        else location.hash = scriptHref({ kind: 'custom', name: result.name });
+        if (script) {
+          revision = result.revision;
+          if (script.sources.includes(state.dryrun?.source)) state.dryrun = null;
+        } else {
+          location.hash = scriptHref({ kind: 'custom', name: result.name });
+        }
       } catch (err) {
         if (!ctx.current()) return;
         if (err instanceof AuthError) failAction(err);
         else error.textContent = err.message;
       } finally {
         save.disabled = upload.disabled = false;
-        if (remove) remove.disabled = script.sources.length > 0;
+        if (remove) remove.disabled = false;
       }
     },
   },
     script ? null : h('div', { class: 'inline-form script-fields' },
       h('label', { class: 'field', for: 'script-name' }, h('span', {}, '脚本文件名'), name),
-      h('label', { class: 'field', for: 'script-upload' }, h('span', {}, '从本地 .py 文件导入（可选）'), upload)),
-    h('label', { class: 'field', for: 'script-code' }, h('span', {}, '脚本内容'), editor),
+      h('label', { class: 'field', for: 'script-upload' }, h('span', {}, '上传 UTF-8 编码的 .py 文件（可选）'), upload)),
+    h('label', { class: 'field', for: 'script-code' }, h('span', {}, '脚本内容（每行输出一条 JSON 代理记录）'), editor),
+    script ? null : h('div', { class: 'form-actions' },
+      h('label', { class: 'script-enable' }, enable, '创建后启用定时采集'),
+      h('span', { class: 'panel-sub' }, '每 30 分钟采集一次，超时 60 秒。也可以先试运行，再到「来源」启用。')),
     error,
-    h('div', { class: 'form-actions' }, save, remove,
-      script?.sources.length ? h('span', { class: 'panel-sub' }, '移除来源配置中的引用后即可删除。') : null),
+    h('div', { class: 'form-actions' }, save, remove),
   );
 }
 
 /* ---------- 文件与导入 ---------- */
 
 async function renderFiles(ctx) {
-  const file = await api('sources/file');
+  let file = await api('sources/file');
   if (!ctx.current()) return;
   document.title = '文件与导入 · 代理池管理';
   const yaml = h('textarea', { id: 'sources-file', class: 'code-editor', rows: 20, wrap: 'off', spellcheck: 'false', value: file.text });
@@ -990,9 +1002,10 @@ async function renderFiles(ctx) {
   save.addEventListener('click', async () => {
     save.disabled = true;
     try {
-      const result = await api('sources/file', { method: 'PUT', body: { text: yaml.value } });
+      const result = await api('sources/file', { method: 'PUT', body: { text: yaml.value, revision: file.revision } });
       notify(result.message);
-      yaml.value = (await api('sources/file')).text;
+      file = await api('sources/file');
+      yaml.value = file.text;
     } catch (error) { failAction(error); } finally { save.disabled = false; }
   });
 
@@ -1050,12 +1063,12 @@ function sourceRows(src) {
   const name = encodeURIComponent(src.name);
 
   const runButton = h('button', {
-    class: 'btn sm', type: 'button', disabled: !src.enabled || !src.in_config || Boolean(src.running_since),
+    class: 'btn sm', type: 'button', disabled: !src.enabled || Boolean(src.running_since),
     'aria-label': `立即运行 ${src.name}`,
     onclick: () => act(runButton, `sources/${name}/run`),
   }, '运行');
   const toggleButton = h('button', {
-    class: 'btn quiet sm', type: 'button', disabled: !src.in_config && !src.enabled,
+    class: 'btn quiet sm', type: 'button',
     'aria-label': `${src.enabled ? '停用' : '启用'} ${src.name}`,
     onclick: () => act(toggleButton, `sources/${name}/${src.enabled ? 'disable' : 'enable'}`),
   }, src.enabled ? '停用' : '启用');
@@ -1096,9 +1109,11 @@ function sourceRows(src) {
     h('td', { class: 'nowrap', 'data-label': '频率' }, `每 ${duration(src.every_s)}`, next),
     h('td', { class: 'actions' },
       h('div', { class: 'btn-group' },
-        runButton,
-        toggleButton,
-        h('a', { class: 'btn quiet sm', href: `#/dryrun?source=${name}`, 'aria-label': `试运行 ${src.name}` }, '试运行'),
+        src.in_config ? [
+          runButton,
+          toggleButton,
+          h('a', { class: 'btn quiet sm', href: `#/dryrun?source=${name}`, 'aria-label': `试运行 ${src.name}` }, '试运行'),
+        ] : null,
         historyButton,
       ),
     ),
@@ -1251,7 +1266,7 @@ async function renderDryrun(ctx) {
   );
 
   els.view.replaceChildren(
-    pageHead('试运行', '执行已登记的来源脚本但不写入数据库，逐行检验格式通过与被拒原因。新脚本建议先设为 enabled: false，测试确认后再启用。'),
+    pageHead('试运行', '检查脚本输出，试运行结果不会入库。确认结果后可在「来源」启用定时采集。'),
     form,
     result,
   );
