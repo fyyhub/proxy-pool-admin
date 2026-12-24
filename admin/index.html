@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f3f9fa">
+<meta name="referrer" content="no-referrer">
+<title>代理池管理</title>
+<link rel="stylesheet" href="admin.css?v=20261224">
+<script src="app.js?v=20261224" defer></script>
+</head>
+<body>
+<div class="app">
+  <header class="masthead">
+    <div class="masthead-row">
+      <p class="brand">代理池管理</p>
+      <div class="tools" id="tools" hidden>
+        <span class="updated" id="updated"></span>
+        <button type="button" class="btn quiet" id="refresh">刷新</button>
+        <button type="button" class="btn quiet" id="logout">退出</button>
+      </div>
+    </div>
+    <nav class="tabs" id="nav" aria-label="页面" hidden>
+      <a href="#/overview" data-route="overview">总览</a>
+      <a href="#/sources" data-route="sources">来源</a>
+      <a href="#/scripts" data-route="scripts">脚本</a>
+      <a href="#/files" data-route="files">文件与导入</a>
+      <a href="#/dryrun" data-route="dryrun">试运行</a>
+      <a href="#/proxies" data-route="proxies">代理</a>
+    </nav>
+  </header>
+  <main id="view" tabindex="-1"></main>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+</body>
+</html>

@@ -1,0 +1,25 @@
+services:
+  pool:
+    build: .
+    environment:
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?先设置 ADMIN_TOKEN}
+      POOL_PROBE_URL: ${POOL_PROBE_URL:-https://api.ipify.org}
+      POOL_VALIDATE: ${POOL_VALIDATE:-1}
+      POOL_VALIDATE_CONCURRENCY: ${POOL_VALIDATE_CONCURRENCY:-24}
+      POOL_GATEWAY: ${POOL_GATEWAY:-1}
+      POOL_GATEWAY_HOST: 0.0.0.0
+      POOL_GATEWAY_PORT: 8081
+      POOL_GATEWAY_AUTH: ${POOL_GATEWAY_AUTH:-}
+      POOL_SOURCES: /app/data/sources.yaml
+      POOL_SOURCES_DEFAULT: /app/config/default-sources.yaml
+      POOL_SOURCES_FALLBACK: /app/sources.yaml
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - pool-data:/app/data
+      - ./sources.yaml:/app/config/default-sources.yaml:ro
+    restart: unless-stopped
+
+volumes:
+  pool-data:

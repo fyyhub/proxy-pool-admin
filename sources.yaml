@@ -1,0 +1,41 @@
+- name: proxifly
+  run:
+    - python
+    - sources/plain_list.py
+    - https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.txt
+    - http
+  every: 30m
+  timeout: 60s
+
+- name: geonode
+  run: [python, sources/geonode.py]
+  every: 1h
+  timeout: 120s
+
+- name: speedx-socks5
+  run:
+    - python
+    - sources/plain_list.py
+    - https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt
+    - socks5
+  every: 30m
+  timeout: 60s
+
+- name: monosans
+  run: [python, sources/monosans.py]
+  every: 1h
+  timeout: 60s
+
+- name: speedx-http
+  run:
+    - python
+    - sources/plain_list.py
+    - https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt
+    - http
+  every: 30m
+  timeout: 60s
+
+- name: free-proxy-list
+  run: [python, sources/free_proxy_list.py]
+  every: 30m
+  timeout: 60s
