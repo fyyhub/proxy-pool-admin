@@ -26,17 +26,18 @@ class RunResult:
 
 
 def _environment(names: list[str]) -> tuple[dict, list[str]]:
-    # Windows 的 requests/urllib3 依赖系统环境（SYSTEMROOT、TEMP 等）初始化网络栈；
-    # 只保留少量变量会触发 WinError 10106。Linux 继续使用最小环境。
-    base = os.environ.copy() if os.name == "nt" else {}
-    env = base | {key: os.environ[key] for key in PASS_ENV if key in os.environ}
+    # Windows 网络栈需要系统目录和临时目录。采集进程不应继承管理口令。
+    keys = PASS_ENV
+    if os.name == "nt":
+        keys += ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
     env.update({key: os.environ[key] for key in PROXY_ENV if key in os.environ})
     env.setdefault("LANG", "C.UTF-8")
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
     secrets = []
     for name in names:
-        if name in os.environ:
+        if name.upper() not in ("ADMIN_TOKEN", "POOL_GATEWAY_AUTH") and name in os.environ:
             env[name] = os.environ[name]
             secrets.append(os.environ[name])
     return env, secrets

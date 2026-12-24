@@ -6,7 +6,7 @@ from textwrap import indent
 import yaml
 from yaml import tokens
 
-from .collector import ConfigError
+from .collector import ConfigError, parse_config
 
 
 def append_source(text: str, source: dict) -> str:
@@ -30,6 +30,27 @@ def append_source(text: str, source: dict) -> str:
     if prefix and not prefix.endswith("\n"):
         prefix += newline
     return prefix + item.replace("\n", newline) + text[end:]
+
+
+def enable_sources(text: str, entries: list[dict], names: set[str]) -> tuple[str, list[dict]]:
+    """只替换目标来源的 enabled 值，保留注释、换行和其他来源的配置。"""
+    disabled = [i for i, item in enumerate(entries) if item["name"] in names and not item["enabled"]]
+    if not disabled:
+        return text, entries
+    root = yaml.compose(text, Loader=yaml.SafeLoader)
+    spans = set()
+    expected = entries.copy()
+    for i in disabled:
+        expected[i] = {**entries[i], "enabled": 1}
+        for key, value in root.value[i].value:
+            if key.value == "enabled" and value.tag == "tag:yaml.org,2002:bool":
+                spans.add((value.start_mark.index, value.end_mark.index))
+    for start, end in sorted(spans, reverse=True):
+        text = text[:start] + "true" + text[end:]
+    updated = parse_config(text)
+    if updated != expected:
+        raise ConfigError("无法单独启用目标来源，请检查 sources.yaml 的 enabled 和锚点")
+    return text, updated
 
 
 def _block_spans(text: str) -> list[tuple[int, int]]:

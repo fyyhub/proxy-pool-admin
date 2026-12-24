@@ -43,6 +43,11 @@ class ScriptUpdate(ScriptContent):
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class ScriptPush(ScriptContent):
+    name: str = Field(max_length=66)
+    revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
 def _valid_name(name: str) -> bool:
     return bool(FILENAME.fullmatch(name) and not WINDOWS_DEVICE.fullmatch(name))
 
@@ -237,12 +242,24 @@ def read_script(kind: ScriptKind, name: str):
         return {**_metadata(kind, path, path.stat(), _source_references()), "text": text, "revision": _revision(data)}
 
 
-def _save_custom_script(path: Path, data: bytes, *, revision: str | None = None, enabled: bool = False) -> dict:
+def _save_custom_script(
+    path: Path, data: bytes, *, revision: str | None = None, enabled: bool = False, push: bool = False,
+) -> dict:
     """新建和保存旧脚本共用同一事务。只给没有配置的脚本补来源。"""
     with configuration_change() as (conn, undo):
-        if revision is None and os.path.lexists(path):
-            raise HTTPException(409, "已有同名自定义脚本")
-        previous = _check_revision(path, revision) if revision is not None else None
+        previous = None
+        if revision is not None:
+            previous = _check_revision(path, revision)
+        elif os.path.lexists(path):
+            if not push:
+                raise HTTPException(409, "已有同名自定义脚本")
+            previous = _read_script(path)
+            if previous != data:
+                raise HTTPException(409, "同名脚本内容不同，请提供当前脚本的 revision 再推送")
+        if push and previous != data:
+            running = conn.execute("SELECT name, run FROM sources WHERE running_since IS NOT NULL")
+            if path in dryrun_paths or path in _references(running):
+                raise HTTPException(409, "脚本正在运行，请等运行结束后再推送新版本")
         config = collector.config_path()
         if config.exists() or conn.execute("SELECT 1 FROM sources WHERE in_config = 1 LIMIT 1").fetchone():
             text = collector.read_config(config)
@@ -258,7 +275,7 @@ def _save_custom_script(path: Path, data: bytes, *, revision: str | None = None,
                 "run": ["python", (DIRECTORIES["custom"] / path.name).as_posix()],
                 "every": "30m",
                 "timeout": "60s",
-                "enabled": enabled,
+                "enabled": enabled or push,
             })
             if len(text) > MAX_CONFIG_CHARS:
                 raise collector.ConfigError("添加后 sources.yaml 超过 128,000 字符")
@@ -266,18 +283,31 @@ def _save_custom_script(path: Path, data: bytes, *, revision: str | None = None,
             names = sorted(_references(entries).get(path, ()))
             if names != [new_name]:
                 raise collector.ConfigError("无法在 sources.yaml 中确认新增的脚本来源")
-        _save(path, data)
-        if previous is None:
-            undo.callback(path.unlink, missing_ok=True)
-        else:
-            undo.callback(_save, path, previous)
-        if previous is None or new_name:
+        elif push:
+            text, entries = source_yaml.enable_sources(text, entries, set(names))
+        if previous != data:
+            _save(path, data)
+            if previous is None:
+                undo.callback(path.unlink, missing_ok=True)
+            else:
+                undo.callback(_save, path, previous)
+        if push or previous is None or new_name:
             save_sources(conn, undo, text, entries)
-        if new_name:
+        if push:
+            # 网络重试不重复调度同一版本。首次添加、内容更新和恢复启用时立即排队。
+            conn.executemany(
+                """UPDATE sources SET enabled = 1,
+                       next_run_at = CASE WHEN enabled = 0 OR ? THEN 0 ELSE next_run_at END
+                   WHERE name = ? AND in_config = 1""",
+                [(previous != data or bool(new_name), name) for name in names],
+            )
+        elif new_name:
             # 删除后同名重建时，旧记录的启用状态和调度时间不适用于新脚本。
             conn.execute("UPDATE sources SET enabled = ?, next_run_at = 0 WHERE name = ?", (enabled, new_name))
     message = "脚本已创建" if previous is None else "脚本已保存"
-    if new_name:
+    if push:
+        message = f"脚本已推送，已启用来源 {'、'.join(names)}"
+    elif new_name:
         status = "已启用" if enabled else "未启用"
         message += f"，来源 {new_name} 已写入 sources.yaml（{status}）"
     return {"name": path.name, "revision": _revision(data), "sources": names, "added": new_name, "message": message}
@@ -287,6 +317,17 @@ def _save_custom_script(path: Path, data: bytes, *, revision: str | None = None,
 def create_script(body: ScriptCreate):
     path = _path("custom", body.name)
     return _save_custom_script(path, _script_bytes(body.text, body.name), enabled=body.enabled)
+
+
+@router.post("/push")
+def push_script(body: ScriptPush):
+    """受管理端鉴权保护，只接收自定义采集脚本。"""
+    path = _path("custom", body.name)
+    if not body.text.strip():
+        raise HTTPException(400, "推送脚本不能为空")
+    data = _script_bytes(body.text, body.name)
+    result = _save_custom_script(path, data, revision=body.revision, push=True)
+    return {**result, "enabled": True}
 
 
 @router.put("/custom/{name}")

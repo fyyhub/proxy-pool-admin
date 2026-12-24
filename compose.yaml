@@ -3,6 +3,7 @@ services:
     build: .
     environment:
       ADMIN_TOKEN: ${ADMIN_TOKEN:?先设置 ADMIN_TOKEN}
+      ADMIN_HOSTS: "${ADMIN_HOSTS:-127.0.0.1,localhost,[::1]}"
       POOL_PROBE_URL: ${POOL_PROBE_URL:-https://api.ipify.org}
       POOL_VALIDATE: ${POOL_VALIDATE:-1}
       POOL_VALIDATE_CONCURRENCY: ${POOL_VALIDATE_CONCURRENCY:-24}
