@@ -39,3 +39,8 @@
   run: [python, sources/free_proxy_list.py]
   every: 30m
   timeout: 60s
+
+- name: proxylister
+  run: [python, sources/proxylister.py]
+  every: 30m
+  timeout: 60s
