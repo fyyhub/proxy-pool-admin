@@ -1,12 +1,14 @@
 import asyncio
 import hmac
+import io
 import json
 import os
+import time
 from collections import Counter
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -541,30 +543,42 @@ def _like_prefix(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-@router.get("/proxies")
-def list_proxies(
-    status: Literal["new", "active", "suspect", "cooling", "banned"] | None = None,
-    protocol: Literal["http", "https", "socks4", "socks5"] | None = None,
-    https: Literal["yes", "no", "unknown"] | None = None,
-    country: str | None = Query(None, max_length=64),
-    exit_ip: str | None = Query(None, max_length=64),
-    q: str | None = Query(None, max_length=100),
-    sort: Literal["recent", "latency", "success", "next_check", "first_seen"] = "recent",
-    page: int = Query(1, ge=1, le=10_000),
-    page_size: int = Query(50, ge=10, le=200),
-):
+class ProxyFilters(BaseModel):
+    protocol: Literal["http", "https", "socks4", "socks5"] | None = None
+    https: Literal["yes", "no", "unknown"] | None = None
+    country: str | None = Field(None, max_length=64)
+    exit_ip: str | None = Field(None, max_length=64)
+    q: str | None = Field(None, max_length=100)
+    sort: Literal["recent", "latency", "success", "next_check", "first_seen"] = "recent"
+
+
+class ProxyListQuery(ProxyFilters):
+    status: Literal["new", "active", "suspect", "cooling", "banned"] | None = None
+    page: int = Field(1, ge=1, le=10_000)
+    page_size: int = Field(50, ge=10, le=200)
+
+
+def _proxy_where(filters: ProxyFilters, status: str | None) -> tuple[str, dict]:
     where, params = [], {}
-    for column, value in (("status", status), ("protocol", protocol), ("country", country), ("exit_ip", exit_ip)):
+    for column, value in (
+        ("status", status), ("protocol", filters.protocol), ("country", filters.country), ("exit_ip", filters.exit_ip),
+    ):
         if value:
             where.append(f"{column} = :{column}")
             params[column] = value
-    if https:
-        where.append(HTTPS_FILTERS[https])
-    if q and q.strip():
+    if filters.https:
+        where.append(HTTPS_FILTERS[filters.https])
+    if filters.q and filters.q.strip():
         where.append("(host LIKE :q ESCAPE '\\' OR exit_ip LIKE :q ESCAPE '\\')")
-        params["q"] = _like_prefix(q.strip())
+        params["q"] = _like_prefix(filters.q.strip())
     clause = f"WHERE {' AND '.join(where)}" if where else ""
+    return clause, params
 
+
+@router.get("/proxies")
+def list_proxies(query: Annotated[ProxyListQuery, Query()]):
+    clause, params = _proxy_where(query, query.status)
+    page, page_size = query.page, query.page_size
     with db.session() as conn:
         total = conn.execute(f"SELECT COUNT(*) FROM proxies {clause}", params).fetchone()[0]
         rows = conn.execute(
@@ -572,7 +586,7 @@ def list_proxies(
             SELECT {LIST_COLUMNS},
                    (SELECT COUNT(*) FROM proxy_sources ps WHERE ps.proxy_id = proxies.id) AS source_count
             FROM proxies {clause}
-            ORDER BY {SORTS[sort]}
+            ORDER BY {SORTS[query.sort]}
             LIMIT :limit OFFSET :offset
             """,
             params | {"limit": page_size, "offset": (page - 1) * page_size},
@@ -588,6 +602,30 @@ def list_proxies(
         "items": [_proxy_out(row) for row in rows],
         "countries": countries,
     }
+
+
+@router.get("/proxies/export", response_class=PlainTextResponse)
+def export_proxies(filters: Annotated[ProxyFilters, Query()]):
+    # 只导出当前可用的入口地址。不同认证账号共用同一入口时只写一行。
+    clause, params = _proxy_where(filters, "active")
+    output = io.BytesIO()
+    count = 0
+    with db.session() as conn:
+        rows = conn.execute(
+            f"SELECT DISTINCT protocol, host, port FROM proxies {clause} ORDER BY {SORTS[filters.sort]}",
+            params,
+        )
+        for row in rows:
+            host = row["host"]
+            if ":" in host:
+                host = f"[{host}]"
+            output.write(f"{row['protocol']}://{host}:{row['port']}\n".encode("utf-8"))
+            count += 1
+    filename = time.strftime("active-proxies-%Y%m%d-%H%M%S.txt")
+    return PlainTextResponse(output.getvalue(), headers={
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "X-Export-Count": str(count),
+    })
 
 
 @router.get("/proxies/{proxy_id}")

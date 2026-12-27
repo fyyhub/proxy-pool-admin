@@ -264,7 +264,7 @@ function commandSummary(run) {
 
 /* ---------- 请求 ---------- */
 
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', body, raw = false } = {}) {
   const headers = { Authorization: `Bearer ${sessionStorage.getItem(TOKEN_KEY) || ''}` };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let response;
@@ -278,6 +278,7 @@ async function api(path, { method = 'GET', body } = {}) {
   } catch {
     throw new ApiError('连不上管理服务，确认它还在运行', 0);
   }
+  if (raw && response.ok) return response;
   const data = await response.json().catch(() => null);
   if (response.status === 401) {
     sessionStorage.removeItem(TOKEN_KEY);
@@ -475,7 +476,7 @@ async function renderOverview(ctx) {
   const totalFlows = Object.keys(LABELS.flow).length;
 
   els.view.replaceChildren(
-    pageHead('总览', '实时监控可用代理水位、三条核心流程健康状态与待处理告警。'),
+    pageHead('总览', '实时监控可用代理水位、三条核心流程健康状态与待处理告警。', exportProxiesButton()),
     alertsSection(data, lowActive, lowHttps),
     h('section', { class: 'kpi-grid', 'aria-label': '核心指标' },
       kpiCard('可用代理', fmt(counts.active), `告警下限 ${fmt(settings.min_active)}`, lowActive ? chip('低于下限', 'bad') : chip('水位正常', 'ok'), lowActive),
@@ -1519,7 +1520,59 @@ function dryRow(row) {
 
 /* ---------- 代理 ---------- */
 
-const PROXY_PARAMS = ['status', 'protocol', 'https', 'country', 'exit_ip', 'q', 'sort', 'page'];
+const PROXY_FILTERS = ['protocol', 'https', 'country', 'exit_ip', 'q'];
+const PROXY_PARAMS = ['status', ...PROXY_FILTERS, 'sort', 'page'];
+
+function exportProxiesButton(query = new URLSearchParams()) {
+  const params = new URLSearchParams();
+  for (const key of PROXY_FILTERS) {
+    if (query.get(key)) params.set(key, query.get(key));
+  }
+  const filtered = Boolean(params.toString());
+  if (query.get('sort')) params.set('sort', query.get('sort'));
+  const label = h('span', {}, filtered ? '导出匹配的可用节点' : '导出可用节点');
+  const button = h('button', {
+    class: 'btn primary', type: 'button',
+    title: '仅导出验证通过的可用节点，覆盖所有分页。TXT 文件不含账号密码。',
+    onclick: async () => {
+      const initial = label.textContent;
+      button.disabled = true;
+      label.textContent = '正在导出…';
+      try {
+        const response = await api(`proxies/export?${params}`, { raw: true });
+        const count = Number(response.headers.get('X-Export-Count'));
+        const file = await response.blob();
+        if (count === 0 && !file.size) {
+          notify(filtered ? '当前筛选条件下没有可用节点' : '暂无验证通过的可用节点');
+          return;
+        }
+        if (!Number.isInteger(count) || count < 1 || !file.size || !file.type.startsWith('text/plain')) {
+          throw new Error('导出内容异常，请刷新后重试');
+        }
+        const disposition = response.headers.get('Content-Disposition') || '';
+        const filename = disposition.match(/filename="([\w-]+\.txt)"/)?.[1] || 'active-proxies.txt';
+        const url = URL.createObjectURL(file);
+        const link = h('a', { href: url, download: filename, hidden: true });
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        notify(`已导出 ${fmt(count)} 个可用节点，不含账号密码`);
+      } catch (error) {
+        failAction(error);
+      } finally {
+        label.textContent = initial;
+        button.disabled = false;
+      }
+    },
+  },
+    s('svg', { class: 'btn-icon', viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+      'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+      s('path', { d: 'M10 2v10m-4-4 4 4 4-4M3 13v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3' })),
+    label,
+  );
+  return button;
+}
 
 function proxiesHref(update = {}, base = state.listQuery) {
   const query = new URLSearchParams(base);
@@ -1545,7 +1598,7 @@ async function renderProxies(ctx) {
   document.title = '代理 · 代理池管理';
 
   const current = (key) => ctx.query.get(key) || '';
-  const hasActiveFilters = ['status', 'protocol', 'https', 'country', 'exit_ip', 'q', 'sort'].some((k) => Boolean(current(k)));
+  const hasActiveFilters = ['status', ...PROXY_FILTERS, 'sort'].some((k) => Boolean(current(k)));
   const selectField = (key, label, options) => {
     const id = `filter-${key}`;
     return h('label', { class: 'field', for: id }, h('span', {}, label),
@@ -1632,7 +1685,7 @@ async function renderProxies(ctx) {
     );
 
   fill(els.view,
-    pageHead('代理节点', '按状态、协议、国家和出口 IP 检索代理，点击任意地址查看详细检查历史。'),
+    pageHead('代理节点', '点击地址查看检查历史。导出仅包含当前可用的节点，覆盖所有分页。', exportProxiesButton(params)),
     filters,
     tableSection,
   );
